@@ -300,6 +300,73 @@ class SerialChainSE3:
         self.margin_m = float(margin_m)
         self.pipette_holder_radius_m = float(pipette_holder_radius_m)
 
+        # Precompute branchless PoE screw exponential tables & home joint frames for batched SIMD/GPU parity
+        self._home_joint_frames_arr = np.stack(self._home_joint_frames, axis=0).astype(np.float64)
+        self._home_joint_frames_list: Tuple[np.ndarray, ...] = tuple(
+            self._home_joint_frames_arr[i] for i in range(self.dof)
+        )
+
+        w_scale = np.ones(self.dof, dtype=np.float64)
+        v_eff = np.zeros((self.dof, 3), dtype=np.float64)
+        K_arr = np.zeros((self.dof, 3, 3), dtype=np.float64)
+        K2_arr = np.zeros((self.dof, 3, 3), dtype=np.float64)
+        Kv_arr = np.zeros((self.dof, 3), dtype=np.float64)
+        K2v_arr = np.zeros((self.dof, 3), dtype=np.float64)
+
+        for i in range(self.dof):
+            vi = self.screw_axes_space[i, :3]
+            wi = self.screw_axes_space[i, 3:]
+            wn = float(np.linalg.norm(wi))
+            if wn < 1e-12:
+                w_scale[i] = 1.0
+                v_eff[i] = vi
+            else:
+                w_scale[i] = wn
+                wu = wi / wn
+                ve = vi / wn
+                Ki = skew3(wu)
+                K2i = Ki @ Ki
+                v_eff[i] = ve
+                K_arr[i] = Ki
+                K2_arr[i] = K2i
+                Kv_arr[i] = Ki @ ve
+                K2v_arr[i] = K2i @ ve
+
+        self._screw_w_scale = w_scale
+        self._screw_v_eff = v_eff
+        self._screw_K = K_arr
+        self._screw_K2 = K2_arr
+        self._screw_Kv = Kv_arr
+        self._screw_K2v = K2v_arr
+        self._eye3_dof = np.broadcast_to(np.eye(3, dtype=np.float64), (self.dof, 3, 3)).copy()
+
+        self._cap_frame_idx = np.array([c.frame_index for c in self.capsules], dtype=np.int64)
+        self._cap_p0 = (
+            np.array([c.p0_local for c in self.capsules], dtype=np.float64)
+            if self.capsules
+            else np.zeros((0, 3), dtype=np.float64)
+        )
+        self._cap_p1 = (
+            np.array([c.p1_local for c in self.capsules], dtype=np.float64)
+            if self.capsules
+            else np.zeros((0, 3), dtype=np.float64)
+        )
+        self._cap_radii = (
+            np.array([c.radius_m for c in self.capsules], dtype=np.float64)
+            if self.capsules
+            else np.zeros((0,), dtype=np.float64)
+        )
+        n_caps_base = len(self.capsules)
+        self._self_pairs_base = np.array(
+            [(i, j) for i in range(n_caps_base) for j in range(i + 2, n_caps_base)],
+            dtype=np.int64,
+        ).reshape(-1, 2)
+        n_caps_tip = n_caps_base + 1
+        self._self_pairs_with_tip = np.array(
+            [(i, j) for i in range(n_caps_tip) for j in range(i + 2, n_caps_tip)],
+            dtype=np.int64,
+        ).reshape(-1, 2)
+
     def within_joint_limits(self, q: Sequence[float] | np.ndarray, tol: float = 1e-9) -> bool:
         arr = np.asarray(q, dtype=np.float64)
         if arr.shape != (self.dof,) or not np.isfinite(arr).all():
@@ -320,15 +387,64 @@ class SerialChainSE3:
     def sample_configuration(self, rng: np.random.Generator) -> np.ndarray:
         return rng.uniform(self.q_lower, self.q_upper).astype(np.float64)
 
+    def _batch_screw_exponentials(self, qs_2d: np.ndarray) -> np.ndarray:
+        """Vectorized branchless `exp([S_i] q_i)` returning `(N, D, 4, 4)` across all joints & samples."""
+        ang = qs_2d * self._screw_w_scale[None, :]  # (N, D)
+        s = np.sin(ang)
+        c = np.cos(ang)
+        one_m_c = 1.0 - c
+        ang_m_s = ang - s
+
+        n_pts = int(qs_2d.shape[0])
+        T_all = np.zeros((n_pts, self.dof, 4, 4), dtype=np.float64)
+        T_all[:, :, 3, 3] = 1.0
+        T_all[:, :, :3, :3] = (
+            self._eye3_dof[None, :, :, :]
+            + s[:, :, None, None] * self._screw_K[None, :, :, :]
+            + one_m_c[:, :, None, None] * self._screw_K2[None, :, :, :]
+        )
+        T_all[:, :, :3, 3] = (
+            ang[:, :, None] * self._screw_v_eff[None, :, :]
+            + one_m_c[:, :, None] * self._screw_Kv[None, :, :]
+            + ang_m_s[:, :, None] * self._screw_K2v[None, :, :]
+        )
+        return T_all
+
+    def _single_screw_exponential(self, i: int, qi: float) -> np.ndarray:
+        ang = float(qi) * float(self._screw_w_scale[i])
+        s = math.sin(ang)
+        c = math.cos(ang)
+        one_m_c = 1.0 - c
+        T = np.eye(4, dtype=np.float64)
+        T[:3, :3] = self._eye3_dof[i] + s * self._screw_K[i] + one_m_c * self._screw_K2[i]
+        T[:3, 3] = ang * self._screw_v_eff[i] + one_m_c * self._screw_Kv[i] + (ang - s) * self._screw_K2v[i]
+        return T
+
     def fk_poe(self, q: Sequence[float] | np.ndarray) -> np.ndarray:
         """Exact Product-of-Exponentials forward kinematics `T(q) = exp([S_1]q_1)...exp([S_n]q_n) M`."""
         arr = np.asarray(q, dtype=np.float64)
         if arr.shape != (self.dof,):
             raise ValueError(f"Expected joint vector of shape ({self.dof},), got {arr.shape}")
-        T = np.eye(4, dtype=np.float64)
-        for i in range(self.dof):
-            T = T @ exp_se3(self.screw_axes_space[i], float(arr[i]))
+        T = self._single_screw_exponential(0, float(arr[0]))
+        for i in range(1, self.dof):
+            T = T @ self._single_screw_exponential(i, float(arr[i]))
         return T @ self.home_matrix
+
+    def batch_fk_poe(self, qs: Sequence[Sequence[float]] | np.ndarray) -> np.ndarray:
+        """Vectorized PoE forward kinematics mapping `(..., D)` -> `(..., 4, 4)`."""
+        arr = np.asarray(qs, dtype=np.float64)
+        if arr.shape[-1] != self.dof:
+            raise ValueError(f"Expected last axis {self.dof}, got {arr.shape}")
+        lead_shape = arr.shape[:-1]
+        flat = arr.reshape(-1, self.dof)
+        if flat.shape[0] == 0:
+            return np.zeros(lead_shape + (4, 4), dtype=np.float64)
+        T_exp = self._batch_screw_exponentials(flat)
+        prefix = T_exp[:, 0]
+        for i in range(1, self.dof):
+            prefix = prefix @ T_exp[:, i]
+        out = prefix @ self.home_matrix
+        return out.reshape(lead_shape + (4, 4))
 
     def fk_matrix(self, q: Sequence[float] | np.ndarray) -> np.ndarray:
         return self.fk_poe(q)
@@ -345,16 +461,79 @@ class SerialChainSE3:
         if arr.shape != (self.dof,):
             raise ValueError(f"Expected joint vector of shape ({self.dof},), got {arr.shape}")
         frames: List[np.ndarray] = [self.base_transform.copy()]
-        prefix = np.eye(4, dtype=np.float64)
-        for i in range(self.dof):
-            prefix = prefix @ exp_se3(self.screw_axes_space[i], float(arr[i]))
-            frames.append(prefix @ self._home_joint_frames[i])
+        prefix = self._single_screw_exponential(0, float(arr[0]))
+        frames.append(prefix @ self._home_joint_frames_list[0])
+        for i in range(1, self.dof):
+            prefix = prefix @ self._single_screw_exponential(i, float(arr[i]))
+            frames.append(prefix @ self._home_joint_frames_list[i])
         frames.append(prefix @ self.home_matrix)
+        return frames
+
+    def batch_joint_frames_world(self, qs_2d: np.ndarray) -> np.ndarray:
+        """Vectorized world SE(3) frames `(N, D + 2, 4, 4)` for `qs_2d` `(N, D)`."""
+        n_pts = int(qs_2d.shape[0])
+        frames = np.empty((n_pts, self.dof + 2, 4, 4), dtype=np.float64)
+        frames[:, 0] = self.base_transform
+        T_exp = self._batch_screw_exponentials(qs_2d)
+        prefix = T_exp[:, 0]
+        frames[:, 1] = prefix @ self._home_joint_frames_arr[0]
+        for i in range(1, self.dof):
+            prefix = prefix @ T_exp[:, i]
+            frames[:, i + 1] = prefix @ self._home_joint_frames_arr[i]
+        frames[:, self.dof + 1] = prefix @ self.home_matrix
         return frames
 
     @property
     def _home_joint_frames(self) -> List[np.ndarray]:
         return [self.base_transform.copy() for _ in range(self.dof)]
+
+    def batch_link_capsules(
+        self,
+        qs: Sequence[Sequence[float]] | np.ndarray,
+        *,
+        attached_tip_length_m: float = 0.0,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Vectorized 3D link + tip capsules `(..., L, 3), (..., L, 3), (L,)` across batch `qs` `(..., D)`."""
+        arr = np.asarray(qs, dtype=np.float64)
+        if arr.shape[-1] != self.dof:
+            raise ValueError(f"Expected last axis {self.dof}, got {arr.shape}")
+        lead_shape = arr.shape[:-1]
+        flat = arr.reshape(-1, self.dof)
+        n_pts = int(flat.shape[0])
+        has_tip = float(attached_tip_length_m) > 1e-6
+        radii = (
+            np.concatenate([self._cap_radii, np.array([0.0035], dtype=np.float64)])
+            if has_tip
+            else self._cap_radii
+        )
+        n_caps = int(radii.size)
+        if n_pts == 0 or n_caps == 0:
+            return (
+                np.zeros(lead_shape + (n_caps, 3), dtype=np.float64),
+                np.zeros(lead_shape + (n_caps, 3), dtype=np.float64),
+                radii,
+            )
+
+        frames = self.batch_joint_frames_world(flat)
+        if self._cap_frame_idx.size > 0:
+            F_c = frames[:, self._cap_frame_idx]  # (N, L_base, 4, 4)
+            R_c = F_c[:, :, :3, :3]
+            t_c = F_c[:, :, :3, 3]
+            p0 = t_c + np.einsum("nlij,lj->nli", R_c, self._cap_p0)
+            p1 = t_c + np.einsum("nlij,lj->nli", R_c, self._cap_p1)
+        else:
+            p0 = np.zeros((n_pts, 0, 3), dtype=np.float64)
+            p1 = np.zeros((n_pts, 0, 3), dtype=np.float64)
+
+        if has_tip:
+            T_ee = frames[:, -1]
+            p_flange = T_ee[:, :3, 3]
+            z_tool = T_ee[:, :3, 2]
+            p_tip = p_flange - float(attached_tip_length_m) * z_tool
+            p0 = np.concatenate([p0, p_flange[:, None, :]], axis=1)
+            p1 = np.concatenate([p1, p_tip[:, None, :]], axis=1)
+
+        return p0.reshape(lead_shape + (n_caps, 3)), p1.reshape(lead_shape + (n_caps, 3)), radii
 
     def link_capsules(
         self,
@@ -363,32 +542,11 @@ class SerialChainSE3:
         attached_tip_length_m: float = 0.0,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return `(p0s, p1s, radii)` in world meters `(L, 3), (L, 3), (L,)` for all robot links + tip."""
-        frames = self.joint_frames_world(q)
-        p0_list: List[np.ndarray] = []
-        p1_list: List[np.ndarray] = []
-        r_list: List[float] = []
-        for cap in self.capsules:
-            F = frames[cap.frame_index]
-            R = F[:3, :3]
-            t = F[:3, 3]
-            p0_list.append(t + R @ np.asarray(cap.p0_local, dtype=np.float64))
-            p1_list.append(t + R @ np.asarray(cap.p1_local, dtype=np.float64))
-            r_list.append(cap.radius_m)
-
-        if attached_tip_length_m > 1e-6:
-            T_ee = frames[-1]
-            p_flange = T_ee[:3, 3]
-            z_tool = T_ee[:3, 2]
-            p_tip = p_flange - float(attached_tip_length_m) * z_tool
-            p0_list.append(p_flange)
-            p1_list.append(p_tip)
-            r_list.append(0.0035)
-
-        return (
-            np.stack(p0_list, axis=0),
-            np.stack(p1_list, axis=0),
-            np.asarray(r_list, dtype=np.float64),
-        )
+        arr = np.asarray(q, dtype=np.float64)
+        if arr.shape != (self.dof,):
+            raise ValueError(f"Expected joint vector of shape ({self.dof},), got {arr.shape}")
+        p0, p1, radii = self.batch_link_capsules(arr[None, :], attached_tip_length_m=attached_tip_length_m)
+        return p0[0], p1[0], radii
 
     def space_jacobian(self, q: Sequence[float] | np.ndarray) -> np.ndarray:
         """Analytical 6xn Space Jacobian `J_s(q)` in linear-first twist ordering `[v_s; w_s]`."""
@@ -631,71 +789,57 @@ class SerialChainSE3:
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Evaluate exact 3D `(pos, rot_mats, lin_vel, ang_vel, lin_acc, ang_acc)` along a trajectory.
 
-        Uses exact analytical PoE twist velocity `V = J_world(q) @ qd` and exact analytical
-        spatial Lie-bracket acceleration recursion so `lin_acc` and `ang_acc` require zero
-        numerical differentiation noise even on non-uniform time grids!
+        Uses vectorized PoE twist velocity `V = J_world(q) @ qd` and analytical spatial Lie-bracket
+        acceleration recursion across all `N` timesteps simultaneously with zero finite-difference noise!
         """
         _ = np.asarray(t, dtype=np.float64)
         qs = np.asarray(q, dtype=np.float64)
         qds = np.asarray(qd, dtype=np.float64)
         qdds = np.asarray(qdd, dtype=np.float64)
         n_steps = int(qs.shape[0])
+        if n_steps == 0:
+            z3 = np.zeros((0, 3), dtype=np.float64)
+            return z3, np.zeros((0, 3, 3), dtype=np.float64), z3.copy(), z3.copy(), z3.copy(), z3.copy()
 
-        pos = np.zeros((n_steps, 3), dtype=np.float64)
-        rots = np.zeros((n_steps, 3, 3), dtype=np.float64)
-        lin_vel = np.zeros((n_steps, 3), dtype=np.float64)
-        ang_vel = np.zeros((n_steps, 3), dtype=np.float64)
-        lin_acc = np.zeros((n_steps, 3), dtype=np.float64)
-        ang_acc = np.zeros((n_steps, 3), dtype=np.float64)
+        T_exp = self._batch_screw_exponentials(qs)  # (N, D, 4, 4)
+        v_prefix = np.zeros((n_steps, 3), dtype=np.float64)
+        w_prefix = np.zeros((n_steps, 3), dtype=np.float64)
+        vs_dot = np.zeros((n_steps, 3), dtype=np.float64)
+        ws_dot = np.zeros((n_steps, 3), dtype=np.float64)
+        T_prefix: Optional[np.ndarray] = None
 
-        for k in range(n_steps):
-            qk = qs[k]
-            qdk = qds[k]
-            qddk = qdds[k]
+        for i in range(self.dof):
+            si_v = self.screw_axes_space[i, :3]
+            si_w = self.screw_axes_space[i, 3:]
+            if i == 0:
+                v2 = np.broadcast_to(si_v, (n_steps, 3))
+                w2 = np.broadcast_to(si_w, (n_steps, 3))
+            else:
+                assert T_prefix is not None
+                R_p = T_prefix[:, :3, :3]
+                p_p = T_prefix[:, :3, 3]
+                w2 = R_p @ si_w
+                v2 = (R_p @ si_v) + np.cross(p_p, w2)
 
-            # Exact PoE forward velocity & acceleration recursion in space frame:
-            # V_s = sum_i J_{s,i} qd_i
-            # V_s_dot = sum_i (J_{s,i} qdd_i + [V_{s,prefix_{i-1}}, J_{s,i}] qd_i)
-            J_s = np.zeros((6, self.dof), dtype=np.float64)
-            T_prefix = np.eye(4, dtype=np.float64)
-            v_prefix = np.zeros(6, dtype=np.float64)
-            vs_dot = np.zeros(6, dtype=np.float64)
+            qdi = qds[:, i : i + 1]
+            qddi = qdds[:, i : i + 1]
+            ad_v = np.cross(w_prefix, v2) - np.cross(w2, v_prefix)
+            ad_w = np.cross(w_prefix, w2)
 
-            for i in range(self.dof):
-                s_col = self.screw_axes_space[0] if i == 0 else (adjoint_se3(T_prefix) @ self.screw_axes_space[i])
-                J_s[:, i] = s_col
-                # Spatial Lie bracket [V_1, V_2] for linear-first twists [v; w]:
-                # [v1, w1; v2, w2] = [w1 x v2 - w2 x v1; w1 x w2]
-                v1, w1 = v_prefix[:3], v_prefix[3:]
-                v2, w2 = s_col[:3], s_col[3:]
-                ad_bracket = np.concatenate([np.cross(w1, v2) - np.cross(w2, v1), np.cross(w1, w2)])
-                vs_dot = vs_dot + s_col * float(qddk[i]) + ad_bracket * float(qdk[i])
-                v_prefix = v_prefix + s_col * float(qdk[i])
-                T_prefix = T_prefix @ exp_se3(self.screw_axes_space[i], float(qk[i]))
+            vs_dot = vs_dot + v2 * qddi + ad_v * qdi
+            ws_dot = ws_dot + w2 * qddi + ad_w * qdi
+            v_prefix = v_prefix + v2 * qdi
+            w_prefix = w_prefix + w2 * qdi
+            T_prefix = T_exp[:, 0] if i == 0 else (T_prefix @ T_exp[:, i])
 
-            T_ee = T_prefix @ self.home_matrix
-            R_ee = T_ee[:3, :3]
-            p_ref = T_ee[:3, 3] - float(attached_tip_length_m) * R_ee[:, 2]
+        assert T_prefix is not None
+        T_ee = T_prefix @ self.home_matrix
+        rots = T_ee[:, :3, :3]
+        pos = T_ee[:, :3, 3] - float(attached_tip_length_m) * rots[:, :, 2]
 
-            vs = v_prefix[:3]
-            ws = v_prefix[3:]
-            vs_d = vs_dot[:3]
-            ws_d = vs_dot[3:]
-
-            # Convert spatial twist (vs, ws) & spatial acceleration (vs_d, ws_d) to material point p_ref:
-            # p_dot = vs + ws x p_ref
-            # p_ddot = vs_d + ws_d x p_ref + ws x p_dot
-            p_dot = vs + np.cross(ws, p_ref)
-            p_ddot = vs_d + np.cross(ws_d, p_ref) + np.cross(ws, p_dot)
-
-            pos[k] = p_ref
-            rots[k] = R_ee
-            lin_vel[k] = p_dot
-            ang_vel[k] = ws
-            lin_acc[k] = p_ddot
-            ang_acc[k] = ws_d
-
-        return pos, rots, lin_vel, ang_vel, lin_acc, ang_acc
+        lin_vel = v_prefix + np.cross(w_prefix, pos)
+        lin_acc = vs_dot + np.cross(ws_dot, pos) + np.cross(w_prefix, lin_vel)
+        return pos, rots, lin_vel, w_prefix, lin_acc, ws_dot
 
     def multi_well_accelerations_3d(
         self,
@@ -707,14 +851,7 @@ class SerialChainSE3:
         well_offsets_xyz: Sequence[Tuple[float, float, float]],
         attached_tip_length_m: float = 0.0,
     ) -> np.ndarray:
-        """Compute exact 3D effective accelerations `(T, K, 3)` in local plate coordinates across `K` wells.
-
-        Includes:
-        - 3D translational acceleration `R^T a_ee`,
-        - 3D Euler angular acceleration `alpha_body x r_well`,
-        - 3D centrifugal acceleration `omega_body x (omega_body x r_well)`,
-        - Gravity tilt projection `R^T [0, 0, g] - [0, 0, g]` when the plate tilts off horizontal!
-        """
+        """Compute exact 3D effective accelerations `(T, K, 3)` in local plate coordinates across `K` wells."""
         _, rots, _, ang_vel_w, lin_acc_w, ang_acc_w = self.trajectory_ee_kinematics(
             t,
             q,
@@ -726,24 +863,16 @@ class SerialChainSE3:
         if offsets.ndim != 2 or offsets.shape[1] != 3:
             raise ValueError(f"well_offsets_xyz must have shape (K, 3), got {offsets.shape}")
 
-        n_steps = rots.shape[0]
-        k_wells = offsets.shape[0]
-        out = np.zeros((n_steps, k_wells, 3), dtype=np.float64)
         g_world = np.array([0.0, 0.0, GRAVITY_M_S2], dtype=np.float64)
+        a_body = np.einsum("nji,nj->ni", rots, lin_acc_w)
+        w_body = np.einsum("nji,nj->ni", rots, ang_vel_w)
+        alpha_body = np.einsum("nji,nj->ni", rots, ang_acc_w)
+        g_tilt = np.einsum("nji,j->ni", rots, g_world) - g_world[None, :]
 
-        for k in range(n_steps):
-            Rt = rots[k].T
-            a_body = Rt @ lin_acc_w[k]
-            w_body = Rt @ ang_vel_w[k]
-            alpha_body = Rt @ ang_acc_w[k]
-            # Quasi-static tilt gravity shift in plate frame: when R = Rz(yaw), g_tilt == [0, 0, 0]
-            g_tilt = (Rt @ g_world) - g_world
-            for j in range(k_wells):
-                rw = offsets[j]
-                euler = np.cross(alpha_body, rw)
-                centrif = np.cross(w_body, np.cross(w_body, rw))
-                out[k, j] = a_body + euler + centrif + g_tilt
-        return out
+        rw = offsets[None, :, :]  # (1, K, 3)
+        euler = np.cross(alpha_body[:, None, :], rw)
+        centrif = np.cross(w_body[:, None, :], np.cross(w_body[:, None, :], rw))
+        return (a_body + g_tilt)[:, None, :] + euler + centrif
 
 
 class UR5eArm(SerialChainSE3):
