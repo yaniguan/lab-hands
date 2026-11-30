@@ -810,6 +810,54 @@ def capsule_aabb_clearance_3d(
     return np.maximum(0.0, dist - radii[..., None])
 
 
+def batch_segment_segment_distance_3d(
+    a0: np.ndarray | Sequence[float],
+    a1: np.ndarray | Sequence[float],
+    b0: np.ndarray | Sequence[float],
+    b1: np.ndarray | Sequence[float],
+) -> np.ndarray:
+    """Exact vectorized 3D Euclidean distance `(...,)` between closed segment pairs `a0->a1` & `b0->b1`."""
+    p1 = np.asarray(a0, dtype=np.float64)
+    q1 = np.asarray(a1, dtype=np.float64)
+    p2 = np.asarray(b0, dtype=np.float64)
+    q2 = np.asarray(b1, dtype=np.float64)
+
+    d1 = q1 - p1
+    d2 = q2 - p2
+    r = p1 - p2
+
+    a = np.sum(d1 * d1, axis=-1)
+    e = np.sum(d2 * d2, axis=-1)
+    f = np.sum(d2 * r, axis=-1)
+    c = np.sum(d1 * r, axis=-1)
+    b = np.sum(d1 * d2, axis=-1)
+
+    a_deg = a <= 1e-18
+    e_deg = e <= 1e-18
+    safe_a = np.where(a_deg, 1.0, a)
+    safe_e = np.where(e_deg, 1.0, e)
+
+    denom = a * e - b * b
+    safe_denom = np.where(denom > 1e-18, denom, 1.0)
+    s_gen = np.where(denom > 1e-18, np.clip((b * f - c * e) / safe_denom, 0.0, 1.0), 0.0)
+    t_gen = (b * s_gen + f) / safe_e
+
+    s_t0 = np.clip(-c / safe_a, 0.0, 1.0)
+    s_t1 = np.clip((b - c) / safe_a, 0.0, 1.0)
+    s_gen = np.where(t_gen < 0.0, s_t0, np.where(t_gen > 1.0, s_t1, s_gen))
+    t_gen = np.clip(t_gen, 0.0, 1.0)
+
+    s = np.where(a_deg, 0.0, np.where(e_deg, s_t0, s_gen))
+    t = np.where(
+        a_deg & e_deg,
+        0.0,
+        np.where(a_deg, np.clip(f / safe_e, 0.0, 1.0), np.where(e_deg, 0.0, t_gen)),
+    )
+
+    closest = (p1 + s[..., None] * d1) - (p2 + t[..., None] * d2)
+    return np.sqrt(np.sum(closest * closest, axis=-1))
+
+
 def segment_segment_distance_3d(
     a0: np.ndarray | Sequence[float],
     a1: np.ndarray | Sequence[float],
@@ -817,40 +865,175 @@ def segment_segment_distance_3d(
     b1: np.ndarray | Sequence[float],
 ) -> float:
     """Exact 3D Euclidean distance between two closed line segments `a0->a1` and `b0->b1`."""
-    p1 = np.asarray(a0, dtype=np.float64)
-    q1 = np.asarray(a1, dtype=np.float64)
-    p2 = np.asarray(b0, dtype=np.float64)
-    q2 = np.asarray(b1, dtype=np.float64)
-    d1 = q1 - p1
-    d2 = q2 - p2
-    r = p1 - p2
-    a = float(np.dot(d1, d1))
-    e = float(np.dot(d2, d2))
-    f = float(np.dot(d2, r))
+    return float(batch_segment_segment_distance_3d(a0, a1, b0, b1))
 
-    if a <= 1e-18 and e <= 1e-18:
-        return float(np.linalg.norm(r))
-    if a <= 1e-18:
-        s = 0.0
-        t = float(np.clip(f / e, 0.0, 1.0))
+
+def _liang_barsky_hit_3d(
+    p0: np.ndarray,
+    p1: np.ndarray,
+    boxes_3d: np.ndarray,
+    pad: np.ndarray,
+) -> np.ndarray:
+    """Exact 3D Liang-Barsky slab intersection of segments `p0->p1` `(N, L, 3)` with inflated AABBs `(M, 6)`."""
+    bmin = boxes_3d[None, None, :, :3] - pad[..., None]  # (N_or_1, L, M, 3)
+    bmax = boxes_3d[None, None, :, 3:] + pad[..., None]  # (N_or_1, L, M, 3)
+    a = p0[:, :, None, :]  # (N, L, 1, 3)
+    d = (p1 - p0)[:, :, None, :]  # (N, L, 1, 3)
+
+    zero_d = np.abs(d) <= 1e-18
+    safe_d = np.where(zero_d, 1.0, d)
+    t1 = (bmin - a) / safe_d
+    t2 = (bmax - a) / safe_d
+    inside_slab = (a >= bmin) & (a <= bmax)
+
+    tmin_c = np.where(zero_d, np.where(inside_slab, -np.inf, 2.0), np.minimum(t1, t2))
+    tmax_c = np.where(zero_d, np.where(inside_slab, np.inf, -1.0), np.maximum(t1, t2))
+
+    tmin = np.maximum(0.0, np.max(tmin_c, axis=-1))
+    tmax = np.minimum(1.0, np.min(tmax_c, axis=-1))
+    return tmin <= tmax
+
+
+def _self_collision_pairs_for_arm(arm: object, n_caps: int, has_tip: bool) -> np.ndarray:
+    if has_tip and hasattr(arm, "_self_pairs_with_tip"):
+        pairs = getattr(arm, "_self_pairs_with_tip")
+        if pairs.shape[0] == max(0, (n_caps - 1) * (n_caps - 2) // 2):
+            return pairs
+    if (not has_tip) and hasattr(arm, "_self_pairs_base"):
+        pairs = getattr(arm, "_self_pairs_base")
+        if pairs.shape[0] == max(0, (n_caps - 1) * (n_caps - 2) // 2):
+            return pairs
+    return np.array(
+        [(i, j) for i in range(n_caps) for j in range(i + 2, n_caps)],
+        dtype=np.int64,
+    ).reshape(-1, 2)
+
+
+def batch_min_clearance_se3(
+    qs: Sequence[Sequence[float]] | np.ndarray,
+    arm: object,
+    scene_3d: BenchScene3D = DEFAULT_SCENE_3D,
+    *,
+    attached_tip_length_m: Optional[float] = None,
+    check_self_collision: bool = True,
+) -> np.ndarray:
+    """Exact vectorized 3D capsule-to-AABB & self-link clearance `(...,)` across batch `qs` `(..., D)`."""
+    eff_tip = (
+        float(scene_3d.attached_tip_length_m)
+        if attached_tip_length_m is None
+        else float(attached_tip_length_m)
+    )
+    arr = np.asarray(qs, dtype=np.float64)
+    dof = int(getattr(arm, "dof", arr.shape[-1]))
+    lead_shape = arr.shape[:-1]
+    flat = arr.reshape(-1, dof)
+    n_pts = int(flat.shape[0])
+    if n_pts == 0:
+        return np.empty(lead_shape, dtype=np.float64)
+
+    if hasattr(arm, "batch_link_capsules"):
+        p0s, p1s, radii = arm.batch_link_capsules(flat, attached_tip_length_m=eff_tip)  # type: ignore[attr-defined]
     else:
-        c = float(np.dot(d1, r))
-        if e <= 1e-18:
-            t = 0.0
-            s = float(np.clip(-c / a, 0.0, 1.0))
-        else:
-            b = float(np.dot(d1, d2))
-            denom = a * e - b * b
-            s = float(np.clip((b * f - c * e) / denom, 0.0, 1.0)) if denom > 1e-18 else 0.0
-            t = (b * s + f) / e
-            if t < 0.0:
-                t = 0.0
-                s = float(np.clip(-c / a, 0.0, 1.0))
-            elif t > 1.0:
-                t = 1.0
-                s = float(np.clip((b - c) / a, 0.0, 1.0))
-    closest = (p1 + s * d1) - (p2 + t * d2)
-    return float(np.linalg.norm(closest))
+        caps_list = [arm.link_capsules(flat[k], attached_tip_length_m=eff_tip) for k in range(n_pts)]  # type: ignore[attr-defined]
+        p0s = np.stack([c[0] for c in caps_list], axis=0)
+        p1s = np.stack([c[1] for c in caps_list], axis=0)
+        radii = caps_list[0][2]
+
+    best = np.full(n_pts, np.inf, dtype=np.float64)
+    boxes = scene_3d.obstacle_array_3d
+    n_caps = int(p0s.shape[1])
+
+    if boxes.shape[0] > 0 and n_caps > 0:
+        cl_all = capsule_aabb_clearance_3d(p0s, p1s, radii[None, :], boxes)  # (N, L, M)
+        if scene_3d.include_table_slab and boxes.shape[0] >= 1:
+            cl_all[:, 0, -1] = np.inf
+        best = np.minimum(best, np.min(cl_all, axis=(-2, -1)))
+
+    if check_self_collision and n_caps >= 3:
+        pairs = _self_collision_pairs_for_arm(arm, n_caps, eff_tip > 1e-6)
+        if pairs.shape[0] > 0:
+            ia, ib = pairs[:, 0], pairs[:, 1]
+            d_seg = batch_segment_segment_distance_3d(p0s[:, ia], p1s[:, ia], p0s[:, ib], p1s[:, ib])
+            r_sum = (radii[ia] + radii[ib])[None, :]
+            cl_self = np.maximum(0.0, d_seg - r_sum)
+            best = np.minimum(best, np.min(cl_self, axis=-1))
+
+    return best.reshape(lead_shape)
+
+
+def batch_in_collision_se3(
+    qs: Sequence[Sequence[float]] | np.ndarray,
+    arm: object,
+    scene_3d: BenchScene3D = DEFAULT_SCENE_3D,
+    *,
+    margin_m: Optional[float] = None,
+    attached_tip_length_m: Optional[float] = None,
+) -> np.ndarray:
+    """Exact broadphase-accelerated vectorized 3D SE(3) collision check `(...,)` across `qs` `(..., D)`."""
+    eff_tip = (
+        float(scene_3d.attached_tip_length_m)
+        if attached_tip_length_m is None
+        else float(attached_tip_length_m)
+    )
+    eff_margin = float(scene_3d.margin_m if margin_m is None else margin_m)
+    arr = np.asarray(qs, dtype=np.float64)
+    dof = int(getattr(arm, "dof", arr.shape[-1]))
+    lead_shape = arr.shape[:-1]
+    flat = arr.reshape(-1, dof)
+    n_pts = int(flat.shape[0])
+    if n_pts == 0:
+        return np.empty(lead_shape, dtype=bool)
+
+    if hasattr(arm, "batch_within_joint_limits"):
+        in_lim = arm.batch_within_joint_limits(flat)  # type: ignore[attr-defined]
+    else:
+        in_lim = np.array([bool(arm.within_joint_limits(flat[k])) for k in range(n_pts)], dtype=bool)  # type: ignore[attr-defined]
+
+    coll = ~in_lim
+    valid_idx = np.flatnonzero(in_lim)
+    if valid_idx.size == 0:
+        return coll.reshape(lead_shape)
+
+    q_val = flat[valid_idx]
+    if hasattr(arm, "batch_link_capsules"):
+        p0s, p1s, radii = arm.batch_link_capsules(q_val, attached_tip_length_m=eff_tip)  # type: ignore[attr-defined]
+    else:
+        caps_list = [arm.link_capsules(q_val[k], attached_tip_length_m=eff_tip) for k in range(q_val.shape[0])]  # type: ignore[attr-defined]
+        p0s = np.stack([c[0] for c in caps_list], axis=0)
+        p1s = np.stack([c[1] for c in caps_list], axis=0)
+        radii = caps_list[0][2]
+
+    n_caps = int(p0s.shape[1])
+    val_coll = np.zeros(valid_idx.size, dtype=bool)
+
+    if n_caps >= 3:
+        pairs = _self_collision_pairs_for_arm(arm, n_caps, eff_tip > 1e-6)
+        if pairs.shape[0] > 0:
+            ia, ib = pairs[:, 0], pairs[:, 1]
+            d_seg = batch_segment_segment_distance_3d(p0s[:, ia], p1s[:, ia], p0s[:, ib], p1s[:, ib])
+            r_sum = (radii[ia] + radii[ib])[None, :]
+            cl_self = np.maximum(0.0, d_seg - r_sum)
+            val_coll |= np.min(cl_self, axis=-1) <= eff_margin
+
+    boxes = scene_3d.obstacle_array_3d
+    rem_mask = ~val_coll
+    if boxes.shape[0] > 0 and n_caps > 0 and bool(np.any(rem_mask)):
+        p0_r = p0s[rem_mask]
+        p1_r = p1s[rem_mask]
+        pad = (radii + eff_margin + 1e-12)[None, :, None]  # (1, L, 1) conservative Minkowski AABB superset
+        broad = _liang_barsky_hit_3d(p0_r, p1_r, boxes, pad)
+        if scene_3d.include_table_slab and boxes.shape[0] >= 1:
+            broad[:, 0, -1] = False
+        any_broad = np.any(broad, axis=(-2, -1))
+        if bool(np.any(any_broad)):
+            cl_narrow = capsule_aabb_clearance_3d(p0_r[any_broad], p1_r[any_broad], radii[None, :], boxes)
+            if scene_3d.include_table_slab and boxes.shape[0] >= 1:
+                cl_narrow[:, 0, -1] = np.inf
+            rem_indices = np.flatnonzero(rem_mask)[any_broad]
+            val_coll[rem_indices] = np.min(cl_narrow, axis=(-2, -1)) <= eff_margin
+
+    coll[valid_idx] = val_coll
+    return coll.reshape(lead_shape)
 
 
 def min_clearance_se3(
@@ -862,39 +1045,16 @@ def min_clearance_se3(
     check_self_collision: bool = True,
 ) -> float:
     """Exact minimum 3D capsule-to-AABB (and non-adjacent self-link) surface clearance (m)."""
-    eff_tip = (
-        float(scene_3d.attached_tip_length_m)
-        if attached_tip_length_m is None
-        else float(attached_tip_length_m)
+    arr = np.asarray(q, dtype=np.float64)
+    return float(
+        batch_min_clearance_se3(
+            arr[None, :],
+            arm,
+            scene_3d=scene_3d,
+            attached_tip_length_m=attached_tip_length_m,
+            check_self_collision=check_self_collision,
+        )[0]
     )
-    p0s, p1s, radii = arm.link_capsules(q, attached_tip_length_m=eff_tip)  # type: ignore[attr-defined]
-    boxes = scene_3d.obstacle_array_3d
-    best = math.inf
-
-    if boxes.shape[0] > 0:
-        # Exclude shoulder column (index 0) from floor-slab check since base bolts to table z=0
-        if scene_3d.include_table_slab and boxes.shape[0] >= 1:
-            obs_boxes = boxes[:-1]
-            slab_box = boxes[-1:]
-            if obs_boxes.shape[0] > 0:
-                cl_obs = capsule_aabb_clearance_3d(p0s, p1s, radii, obs_boxes)
-                best = min(best, float(np.min(cl_obs)))
-            if p0s.shape[0] > 1:
-                cl_slab = capsule_aabb_clearance_3d(p0s[1:], p1s[1:], radii[1:], slab_box)
-                best = min(best, float(np.min(cl_slab)))
-        else:
-            cl_all = capsule_aabb_clearance_3d(p0s, p1s, radii, boxes)
-            best = min(best, float(np.min(cl_all)))
-
-    if check_self_collision and p0s.shape[0] >= 3:
-        n_caps = int(p0s.shape[0])
-        for i in range(n_caps):
-            for j in range(i + 2, n_caps):
-                d_seg = segment_segment_distance_3d(p0s[i], p1s[i], p0s[j], p1s[j])
-                cl_self = max(0.0, d_seg - float(radii[i] + radii[j]))
-                if cl_self < best:
-                    best = cl_self
-    return best
 
 
 def in_collision_se3(
@@ -906,16 +1066,16 @@ def in_collision_se3(
     attached_tip_length_m: Optional[float] = None,
 ) -> bool:
     """Return True if `q` violates joint limits, self-collides, or breaches 3D AABB `margin_m`."""
-    if not arm.within_joint_limits(q):  # type: ignore[attr-defined]
-        return True
-    eff_margin = float(scene_3d.margin_m if margin_m is None else margin_m)
-    cl = min_clearance_se3(
-        q,
-        arm,
-        scene_3d=scene_3d,
-        attached_tip_length_m=attached_tip_length_m,
+    arr = np.asarray(q, dtype=np.float64)
+    return bool(
+        batch_in_collision_se3(
+            arr[None, :],
+            arm,
+            scene_3d=scene_3d,
+            margin_m=margin_m,
+            attached_tip_length_m=attached_tip_length_m,
+        )[0]
     )
-    return bool(cl <= eff_margin)
 
 
 def kinematic_sweep_bound_se3(
@@ -943,6 +1103,9 @@ def kinematic_sweep_bound_se3(
     return float(total)
 
 
+_COARSE_S_SE3 = np.array([[0.5], [0.25], [0.75]], dtype=np.float64)
+
+
 def edge_free_se3(
     qa: Sequence[float] | np.ndarray,
     qb: Sequence[float] | np.ndarray,
@@ -966,9 +1129,8 @@ def edge_free_se3(
     )
     base_margin = float(scene_3d.margin_m if margin_m is None else margin_m)
 
-    if in_collision_se3(a, arm, scene_3d, margin_m=base_margin, attached_tip_length_m=eff_tip):
-        return False
-    if in_collision_se3(b, arm, scene_3d, margin_m=base_margin, attached_tip_length_m=eff_tip):
+    q_ends = np.stack([a, b], axis=0)
+    if bool(np.any(batch_in_collision_se3(q_ends, arm, scene_3d, margin_m=base_margin, attached_tip_length_m=eff_tip))):
         return False
 
     sweep = kinematic_sweep_bound_se3(a, b, arm, attached_tip_length_m=eff_tip)
@@ -976,32 +1138,41 @@ def edge_free_se3(
         return True
 
     n = max(2, int(math.ceil(sweep / max_sweep_step_m)) + 1)
-    s_grid = np.linspace(0.0, 1.0, n, dtype=np.float64)
-    half_step_m = 0.5 * sweep / float(n - 1)
     diff = b - a
 
     # Coarse midpoint early-reject for long chords
     if n > 8:
-        for sc in (0.5, 0.25, 0.75):
-            if in_collision_se3(a + sc * diff, arm, scene_3d, margin_m=base_margin, attached_tip_length_m=eff_tip):
-                return False
+        q_coarse = a[None, :] + _COARSE_S_SE3 * diff[None, :]
+        if bool(
+            np.any(
+                batch_in_collision_se3(
+                    q_coarse, arm, scene_3d, margin_m=base_margin, attached_tip_length_m=eff_tip
+                )
+            )
+        ):
+            return False
 
-    cl_samples = np.array(
-        [
-            min_clearance_se3(a + float(s) * diff, arm, scene_3d, attached_tip_length_m=eff_tip)
-            for s in s_grid
-        ],
-        dtype=np.float64,
+    s_grid = np.linspace(0.0, 1.0, n, dtype=np.float64)
+    qs_grid = a[None, :] + s_grid[:, None] * diff[None, :]
+    half_step_m = 0.5 * sweep / float(n - 1)
+
+    # Sound fast-accept via LabHandsLean 6-DoF Lipschitz swept-segment margin inflation
+    hits_inflated = batch_in_collision_se3(
+        qs_grid,
+        arm,
+        scene_3d,
+        margin_m=base_margin + half_step_m,
+        attached_tip_length_m=eff_tip,
     )
-    if bool(np.any(cl_samples <= base_margin)):
-        return False
-    if bool(np.all(cl_samples > base_margin + half_step_m)):
+    if not bool(np.any(hits_inflated)):
         return True
 
+    cl_flagged = batch_min_clearance_se3(qs_grid[hits_inflated], arm, scene_3d, attached_tip_length_m=eff_tip)
+    if bool(np.any(cl_flagged <= base_margin)):
+        return False
+
     # Adaptive Lipschitz midpoint refinement on narrow-band intervals
-    uncertain_intervals = (cl_samples[:-1] <= base_margin + half_step_m) | (
-        cl_samples[1:] <= base_margin + half_step_m
-    )
+    uncertain_intervals = hits_inflated[:-1] | hits_inflated[1:]
     s_lo = s_grid[:-1][uncertain_intervals]
     s_hi = s_grid[1:][uncertain_intervals]
 
@@ -1010,13 +1181,8 @@ def edge_free_se3(
             return True
         s_mid = 0.5 * (s_lo + s_hi)
         rad = 0.5 * (s_hi - s_lo) * sweep
-        cl_mid = np.array(
-            [
-                min_clearance_se3(a + float(sm) * diff, arm, scene_3d, attached_tip_length_m=eff_tip)
-                for sm in s_mid
-            ],
-            dtype=np.float64,
-        )
+        q_mid = a[None, :] + s_mid[:, None] * diff[None, :]
+        cl_mid = batch_min_clearance_se3(q_mid, arm, scene_3d, attached_tip_length_m=eff_tip)
         if bool(np.any(cl_mid <= base_margin)):
             return False
         still = cl_mid <= (base_margin + rad)
@@ -1046,19 +1212,27 @@ def path_min_clearance_se3(
         if attached_tip_length_m is None
         else float(attached_tip_length_m)
     )
-    pts = [np.asarray(p, dtype=np.float64) for p in path]
-    best = min(min_clearance_se3(p, arm, scene_3d, attached_tip_length_m=eff_tip) for p in pts)
-    if len(pts) == 1 or best <= 0.0:
+    pts = np.stack([np.asarray(p, dtype=np.float64) for p in path], axis=0)
+    best = float(np.min(batch_min_clearance_se3(pts, arm, scene_3d, attached_tip_length_m=eff_tip)))
+    if pts.shape[0] == 1 or best <= 0.0:
         return max(0.0, best)
 
+    int_q_chunks: List[np.ndarray] = []
+    int_penalties: List[np.ndarray] = []
     for qa, qb in zip(pts, pts[1:]):
         sweep = kinematic_sweep_bound_se3(qa, qb, arm, attached_tip_length_m=eff_tip)
         if sweep <= 1e-12:
             continue
         n = max(3, int(math.ceil(sweep / max_sweep_step_m)) + 1)
         half_step = 0.5 * sweep / float(n - 1)
-        for s in np.linspace(0.0, 1.0, n)[1:-1]:
-            cl = min_clearance_se3(qa + float(s) * (qb - qa), arm, scene_3d, attached_tip_length_m=eff_tip)
-            best = min(best, max(0.0, cl - 0.25 * half_step))
+        s_int = np.linspace(0.0, 1.0, n, dtype=np.float64)[1:-1]
+        int_q_chunks.append(qa[None, :] + s_int[:, None] * (qb - qa)[None, :])
+        int_penalties.append(np.full(s_int.size, 0.25 * half_step, dtype=np.float64))
+
+    if int_q_chunks:
+        all_q = np.concatenate(int_q_chunks, axis=0)
+        all_pen = np.concatenate(int_penalties, axis=0)
+        cl_int = batch_min_clearance_se3(all_q, arm, scene_3d, attached_tip_length_m=eff_tip)
+        best = min(best, float(np.min(np.maximum(0.0, cl_int - all_pen))))
     return max(0.0, best)
 

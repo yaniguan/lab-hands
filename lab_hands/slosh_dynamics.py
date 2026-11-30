@@ -24,6 +24,7 @@ Implements:
 
 from __future__ import annotations
 
+import functools
 import math
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
@@ -326,37 +327,43 @@ def simulate_nonlinear_bessel_slosh(
     wx = np.zeros(k_wells, dtype=np.float64)
     wy = np.zeros(k_wells, dtype=np.float64)
 
+    # Pre-scale forcing terms once outside the RK4 sub-step loop
+    ax_inv_all = a_pad[:, :, 0] * inv_L
+    ay_inv_all = a_pad[:, :, 1] * inv_L
+    ge_inv_all = np.maximum(0.1 * GRAVITY_M_S2, GRAVITY_M_S2 + a_pad[:, :, 2]) * inv_L
+    half_h = 0.5 * h_step
+    sixth_h = h_step / 6.0
+
     def _rhs(
         tx_s: np.ndarray,
         ty_s: np.ndarray,
         wx_s: np.ndarray,
         wy_s: np.ndarray,
-        ax_s: np.ndarray,
-        ay_s: np.ndarray,
-        az_s: np.ndarray,
+        ax_l: np.ndarray,
+        ay_l: np.ndarray,
+        ge_l: np.ndarray,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         ctx = np.cos(tx_s)
         stx = np.sin(tx_s)
         cty = np.cos(ty_s)
         sty = np.sin(ty_s)
         safe_cty = np.maximum(0.25, cty)
-        g_eff = np.maximum(0.1 * GRAVITY_M_S2, GRAVITY_M_S2 + az_s)
         r2 = tx_s * tx_s + ty_s * ty_s
 
         dd_tx = (
             2.0 * wx_s * wy_s * sty
             - two_zw * wx_s * safe_cty
-            - (g_eff * inv_L) * stx
-            - (ax_s * inv_L) * ctx
+            - ge_l * stx
+            - ax_l * ctx
             - nl_coeff * r2 * tx_s
         ) / safe_cty
 
         dd_ty = (
             -(wx_s * wx_s) * sty * cty
             - two_zw * wy_s
-            - (g_eff * inv_L) * ctx * sty
-            - (ay_s * inv_L) * cty
-            + (ax_s * inv_L) * stx * sty
+            - ge_l * ctx * sty
+            - ay_l * cty
+            + ax_l * stx * sty
             - nl_coeff * r2 * ty_s
         )
         return wx_s, wy_s, dd_tx, dd_ty
@@ -366,43 +373,43 @@ def simulate_nonlinear_bessel_slosh(
     max_angle_clamp = 1.28
 
     for step_i in range(a_pad.shape[0]):
-        ax_i = a_pad[step_i, :, 0]
-        ay_i = a_pad[step_i, :, 1]
-        az_i = a_pad[step_i, :, 2]
+        ax_l = ax_inv_all[step_i]
+        ay_l = ay_inv_all[step_i]
+        ge_l = ge_inv_all[step_i]
 
         for _ in range(n_sub):
-            k1_tx, k1_ty, k1_wx, k1_wy = _rhs(tx, ty, wx, wy, ax_i, ay_i, az_i)
+            k1_tx, k1_ty, k1_wx, k1_wy = _rhs(tx, ty, wx, wy, ax_l, ay_l, ge_l)
             k2_tx, k2_ty, k2_wx, k2_wy = _rhs(
-                tx + 0.5 * h_step * k1_tx,
-                ty + 0.5 * h_step * k1_ty,
-                wx + 0.5 * h_step * k1_wx,
-                wy + 0.5 * h_step * k1_wy,
-                ax_i,
-                ay_i,
-                az_i,
+                tx + half_h * k1_tx,
+                ty + half_h * k1_ty,
+                wx + half_h * k1_wx,
+                wy + half_h * k1_wy,
+                ax_l,
+                ay_l,
+                ge_l,
             )
             k3_tx, k3_ty, k3_wx, k3_wy = _rhs(
-                tx + 0.5 * h_step * k2_tx,
-                ty + 0.5 * h_step * k2_ty,
-                wx + 0.5 * h_step * k2_wx,
-                wy + 0.5 * h_step * k2_wy,
-                ax_i,
-                ay_i,
-                az_i,
+                tx + half_h * k2_tx,
+                ty + half_h * k2_ty,
+                wx + half_h * k2_wx,
+                wy + half_h * k2_wy,
+                ax_l,
+                ay_l,
+                ge_l,
             )
             k4_tx, k4_ty, k4_wx, k4_wy = _rhs(
                 tx + h_step * k3_tx,
                 ty + h_step * k3_ty,
                 wx + h_step * k3_wx,
                 wy + h_step * k3_wy,
-                ax_i,
-                ay_i,
-                az_i,
+                ax_l,
+                ay_l,
+                ge_l,
             )
-            tx = np.clip(tx + (h_step / 6.0) * (k1_tx + 2.0 * k2_tx + 2.0 * k3_tx + k4_tx), -max_angle_clamp, max_angle_clamp)
-            ty = np.clip(ty + (h_step / 6.0) * (k1_ty + 2.0 * k2_ty + 2.0 * k3_ty + k4_ty), -max_angle_clamp, max_angle_clamp)
-            wx = wx + (h_step / 6.0) * (k1_wx + 2.0 * k2_wx + 2.0 * k3_wx + k4_wx)
-            wy = wy + (h_step / 6.0) * (k1_wy + 2.0 * k2_wy + 2.0 * k3_wy + k4_wy)
+            tx = np.clip(tx + sixth_h * (k1_tx + 2.0 * k2_tx + 2.0 * k3_tx + k4_tx), -max_angle_clamp, max_angle_clamp)
+            ty = np.clip(ty + sixth_h * (k1_ty + 2.0 * k2_ty + 2.0 * k3_ty + k4_ty), -max_angle_clamp, max_angle_clamp)
+            wx = wx + sixth_h * (k1_wx + 2.0 * k2_wx + 2.0 * k3_wx + k4_wx)
+            wy = wy + sixth_h * (k1_wy + 2.0 * k2_wy + 2.0 * k3_wy + k4_wy)
 
         cos_tilt = np.maximum(0.20, np.cos(tx) * np.cos(ty))
         tan_tilt = np.sqrt(np.maximum(0.0, 1.0 - cos_tilt * cos_tilt)) / cos_tilt
@@ -481,29 +488,22 @@ def residual_vibration_ratio(
     return math.hypot(c_sum, s_sum)
 
 
-def _solve_damped_ei_normalized(zeta: float, v_tol: float = 0.05) -> Tuple[np.ndarray, np.ndarray]:
-    """Exact damped EI shaper via homotopy Newton polish from the closed-form undamped EI solution.
-
-    Enforces Singhose, Seering & Singer (1994) conditions at `omega_n = 1`:
-      1-2. Exact zero vibration `C(r_1) = 0, S(r_1) = 0` at lower notch `r_1 < 1`
-      3-4. Exact zero vibration `C(r_2) = 0, S(r_2) = 0` at upper notch `r_2 > 1`
-      5.   Peak residual vibration at `r = 1` equals `V_tol` (`V(1, zeta) == v_tol`)
-      6.   Stationary sensitivity slope `dV/dr(1, zeta) == 0`
-    """
-    a1_0 = 0.25 * (1.0 + v_tol)
-    a2_0 = 0.50 * (1.0 - v_tol)
+@functools.lru_cache(maxsize=256)
+def _solve_damped_ei_cached(zeta_q: float, v_tol_q: float) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+    a1_0 = 0.25 * (1.0 + v_tol_q)
+    a2_0 = 0.50 * (1.0 - v_tol_q)
     tau2_0 = math.pi
     tau3_0 = 2.0 * math.pi
-    r1_0 = math.acos(-(1.0 - v_tol) / (1.0 + v_tol)) / math.pi
+    r1_0 = math.acos(-(1.0 - v_tol_q) / (1.0 + v_tol_q)) / math.pi
     r2_0 = 2.0 - r1_0
 
     x = np.array([a1_0, a2_0, tau2_0, tau3_0, r1_0, r2_0], dtype=np.float64)
-    if zeta <= 1e-10:
-        a3 = 1.0 - x[0] - x[1]
-        return np.array([0.0, x[2], x[3]], dtype=np.float64), np.array([x[0], x[1], a3], dtype=np.float64)
+    if zeta_q <= 1e-10:
+        a3 = 1.0 - float(x[0]) - float(x[1])
+        return (0.0, float(x[2]), float(x[3])), (float(x[0]), float(x[1]), a3)
 
-    n_homotopy = max(2, int(math.ceil(zeta / 0.08)))
-    for z_step in np.linspace(zeta / n_homotopy, zeta, n_homotopy):
+    n_homotopy = max(2, int(math.ceil(zeta_q / 0.08)))
+    for z_step in np.linspace(zeta_q / n_homotopy, zeta_q, n_homotopy):
         zf = float(z_step)
         sq = math.sqrt(max(1e-8, 1.0 - zf * zf))
 
@@ -526,7 +526,7 @@ def _solve_damped_ei_normalized(zeta: float, v_tol: float = 0.05) -> Tuple[np.nd
                 residual_vibration_ratio(ts, amps, 1.0 + dr, zf)
                 - residual_vibration_ratio(ts, amps, 1.0 - dr, zf)
             ) / (2.0 * dr)
-            return np.array([c1, s1, c2, s2, v_nom - v_tol, dv_dr], dtype=np.float64)
+            return np.array([c1, s1, c2, s2, v_nom - v_tol_q, dv_dr], dtype=np.float64)
 
         for _ in range(12):
             f0 = _res(x)
@@ -543,7 +543,13 @@ def _solve_damped_ei_normalized(zeta: float, v_tol: float = 0.05) -> Tuple[np.nd
 
     a1_f, a2_f, t2_f, t3_f = float(x[0]), float(x[1]), float(x[2]), float(x[3])
     a3_f = 1.0 - a1_f - a2_f
-    return np.array([0.0, t2_f, t3_f], dtype=np.float64), np.array([a1_f, a2_f, a3_f], dtype=np.float64)
+    return (0.0, t2_f, t3_f), (a1_f, a2_f, a3_f)
+
+
+def _solve_damped_ei_normalized(zeta: float, v_tol: float = 0.05) -> Tuple[np.ndarray, np.ndarray]:
+    """Exact damped EI shaper via homotopy Newton polish from the closed-form undamped EI solution."""
+    ts_tup, amps_tup = _solve_damped_ei_cached(round(float(zeta), 11), round(float(v_tol), 11))
+    return np.array(ts_tup, dtype=np.float64), np.array(amps_tup, dtype=np.float64)
 
 
 def design_input_shaper(

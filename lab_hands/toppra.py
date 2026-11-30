@@ -357,65 +357,139 @@ def parameterize_toppra(
     _, qp_g, qpp_g, qppp_g = eval_c3_blended_pieces(pieces, s_grid, dof)
 
     # State velocity ceiling x_max[i] from joint speed, corner centripetal accel, and corner curvature jerk
-    x_max = np.full(n_grid, 1e8, dtype=np.float64)
-    for i in range(n_grid):
-        for d in range(dof):
-            aqp = abs(float(qp_g[i, d]))
-            aqpp = abs(float(qpp_g[i, d]))
-            aqppp = abs(float(qppp_g[i, d]))
-            if aqp > 1e-11:
-                x_max[i] = min(x_max[i], (float(v_lim[d]) / aqp) ** 2)
-            if aqpp > 1e-11:
-                x_max[i] = min(x_max[i], 0.85 * float(a_lim[d]) / aqpp)
-            if aqppp > 1e-11:
-                x_max[i] = min(x_max[i], (0.75 * float(j_lim[d]) / aqppp) ** (2.0 / 3.0))
+    aqp = np.abs(qp_g)
+    aqpp = np.abs(qpp_g)
+    aqppp = np.abs(qppp_g)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        c_v = np.where(aqp > 1e-11, (v_lim[None, :] / np.maximum(aqp, 1e-30)) ** 2, 1e8)
+        c_a = np.where(aqpp > 1e-11, 0.85 * a_lim[None, :] / np.maximum(aqpp, 1e-30), 1e8)
+        c_j = np.where(aqppp > 1e-11, (0.75 * j_lim[None, :] / np.maximum(aqppp, 1e-30)) ** (2.0 / 3.0), 1e8)
+    x_max = np.minimum(1e8, np.min(np.minimum(np.minimum(c_v, c_a), c_j), axis=1))
     x_max[0] = 0.0
     x_max[-1] = 0.0
+
+    # Precompute stage-wise joint acceleration linear bounds & joint-vs-joint Fourier-Motzkin bounds once!
+    m_stages = n_grid - 1
+    cu_a = qp_g[:-1]  # (M, D)
+    cx_a = qpp_g[:-1]  # (M, D)
+    cu_b = qp_g[1:] + 2.0 * ds_grid[:, None] * qpp_g[1:]  # (M, D)
+    cx_b = qpp_g[1:]  # (M, D)
+
+    cu_all = np.concatenate([cu_a, cu_b], axis=1)  # (M, 2D)
+    cx_all = np.concatenate([cx_a, cx_b], axis=1)  # (M, 2D)
+    am_all = np.concatenate([a_lim, a_lim], axis=0)[None, :]  # (1, 2D)
+
+    # Pure centripetal bound |cx * x| <= am where |cu| <= 1e-11 and |cx| > 1e-12
+    zero_u_mask = (np.abs(cu_all) <= 1e-11) & (np.abs(cx_all) > 1e-12)
+    cent_bounds = np.where(zero_u_mask, am_all / np.maximum(np.abs(cx_all), 1e-30), np.inf)
+    hi_cent_stage = np.min(cent_bounds, axis=1)  # (M,)
+
+    act_u = np.abs(cu_all) > 1e-11  # (M, 2D)
+    safe_cu = np.where(act_u, cu_all, 1.0)
+    # Active joint rows satisfy alpha_j * x + beta_j <= u <= alpha_j * x + delta_j
+    alpha_j = np.where(act_u, -cx_all / safe_cu, 0.0)  # (M, 2D)
+    half_span_j = np.where(act_u, am_all / np.abs(safe_cu), np.inf)
+    beta_j = np.where(act_u, -half_span_j, -np.inf)  # (M, 2D)
+    delta_j = np.where(act_u, half_span_j, np.inf)  # (M, 2D)
+
+    # Pairwise joint-vs-joint elimination across all M stages simultaneously: (M, 2D, 2D)
+    pair_active = act_u[:, :, None] & act_u[:, None, :]
+    A_jj = alpha_j[:, :, None] - alpha_j[:, None, :]
+    B_jj = delta_j[:, None, :] - beta_j[:, :, None]
+
+    infeas_jj = np.any(pair_active & (np.abs(A_jj) <= 1e-13) & (B_jj < -1e-9), axis=(1, 2))
+    pos_jj = pair_active & (A_jj > 1e-13)
+    neg_jj = pair_active & (A_jj < -1e-13)
+    safe_A_pos = np.where(pos_jj, A_jj, 1.0)
+    safe_A_neg = np.where(neg_jj, A_jj, -1.0)
+    hi_jj = np.min(np.where(pos_jj, B_jj / safe_A_pos, np.inf), axis=(1, 2))
+    lo_jj = np.max(np.where(neg_jj, B_jj / safe_A_neg, 0.0), axis=(1, 2))
+    hi_base_stage = np.minimum(np.minimum(x_max[:-1], hi_cent_stage), hi_jj)
+    inv_2ds_arr = 0.5 / ds_grid
 
     # --- 1. TOPP-RA Backward Reachability Pass ---
     K = np.zeros((n_grid, 2), dtype=np.float64)
     K[-1, :] = 0.0
-    for i in range(n_grid - 2, -1, -1):
-        li, ui = _one_step_controllable_interval(
-            float(x_max[i]),
-            qp_g[i],
-            qpp_g[i],
-            qp_g[i + 1],
-            qpp_g[i + 1],
-            a_lim,
-            float(ds_grid[i]),
-            float(K[i + 1, 0]),
-            float(K[i + 1, 1]),
-        )
-        K[i, 0] = li
-        K[i, 1] = ui
+    for i in range(m_stages - 1, -1, -1):
+        if infeas_jj[i]:
+            K[i, :] = 0.0
+            continue
+        l_next = float(K[i + 1, 0])
+        u_next = float(K[i + 1, 1])
+        if u_next < l_next - 1e-9:
+            K[i, :] = 0.0
+            continue
+
+        lo = float(lo_jj[i])
+        hi = float(hi_base_stage[i])
+        if hi < lo - 1e-12:
+            K[i, :] = 0.0
+            continue
+
+        inv_2ds = float(inv_2ds_arr[i])
+        alpha_0 = -inv_2ds
+        beta_0 = l_next * inv_2ds
+        delta_0 = u_next * inv_2ds
+
+        act_i = act_u[i]
+        if bool(np.any(act_i)):
+            aj = alpha_j[i, act_i]
+            bj = beta_j[i, act_i]
+            dj = delta_j[i, act_i]
+
+            # Cross-pairs (0, k): (alpha_0 - aj) * x <= dj - beta_0
+            A_0k = alpha_0 - aj
+            B_0k = dj - beta_0
+            # Cross-pairs (m, 0): (aj - alpha_0) * x <= delta_0 - bj
+            A_m0 = -A_0k
+            B_m0 = delta_0 - bj
+
+            A_cross = np.concatenate([A_0k, A_m0])
+            B_cross = np.concatenate([B_0k, B_m0])
+            z_c = np.abs(A_cross) <= 1e-13
+            if bool(np.any(z_c & (B_cross < -1e-9))):
+                K[i, :] = 0.0
+                continue
+            pos_c = A_cross > 1e-13
+            if bool(np.any(pos_c)):
+                hi = min(hi, float(np.min(B_cross[pos_c] / A_cross[pos_c])))
+            neg_c = A_cross < -1e-13
+            if bool(np.any(neg_c)):
+                lo = max(lo, float(np.max(B_cross[neg_c] / A_cross[neg_c])))
+
+        if hi < lo:
+            if lo - hi <= 1e-7:
+                mid = max(0.0, 0.5 * (lo + hi))
+                K[i, 0] = mid
+                K[i, 1] = mid
+            else:
+                K[i, :] = 0.0
+        else:
+            K[i, 0] = max(0.0, lo)
+            K[i, 1] = max(0.0, hi)
     K[0, :] = 0.0
 
     # --- 2. TOPP-RA Forward Time-Optimal Pass ---
     x_opt = np.zeros(n_grid, dtype=np.float64)
-    u_opt = np.zeros(n_grid - 1, dtype=np.float64)
+    u_opt = np.zeros(m_stages, dtype=np.float64)
     t_stage = np.zeros(n_grid, dtype=np.float64)
 
-    for i in range(n_grid - 1):
+    for i in range(m_stages):
         xi = float(x_opt[i])
         ds = float(ds_grid[i])
-        alphas, betas, gammas, deltas = _stage_u_linear_bounds(
-            qp_g[i],
-            qpp_g[i],
-            qp_g[i + 1],
-            qpp_g[i + 1],
-            a_lim,
-            ds,
-            float(K[i + 1, 0]),
-            float(K[i + 1, 1]),
-        )
-        u_lo = float(np.max(alphas * xi + betas))
-        u_hi = float(np.min(gammas * xi + deltas))
+        inv_2ds = float(inv_2ds_arr[i])
+        u_lo = (float(K[i + 1, 0]) - xi) * inv_2ds
+        u_hi = (float(K[i + 1, 1]) - xi) * inv_2ds
+        act_i = act_u[i]
+        if bool(np.any(act_i)):
+            aj = alpha_j[i, act_i]
+            u_lo = max(u_lo, float(np.max(aj * xi + beta_j[i, act_i])))
+            u_hi = min(u_hi, float(np.min(aj * xi + delta_j[i, act_i])))
         ui = u_hi if u_hi >= u_lo else 0.5 * (u_lo + u_hi)
         x_next = float(np.clip(xi + 2.0 * ds * ui, K[i + 1, 0], K[i + 1, 1]))
-        if i == n_grid - 2:
+        if i == m_stages - 1:
             x_next = 0.0
-        ui = (x_next - xi) / (2.0 * ds)
+        ui = (x_next - xi) * inv_2ds
         u_opt[i] = ui
         x_opt[i + 1] = x_next
 
