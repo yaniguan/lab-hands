@@ -1,5 +1,39 @@
 """Reusable 2-DoF & 6/7-DoF SE(3) kinematics, collision checking, planning, TOPP-RA, slosh & tactile primitives."""
 
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .action_log_pipeline import (
+        ACTION_LOG_SOURCE_REGISTRY,
+        PERMISSIVE_SPDX_LICENSES,
+        ActionLogLicenseError,
+        ActionLogSourceSpec,
+        ActionSequenceValidation,
+        ActionWindow,
+        AtomicActionEvent,
+        BratEntitySpan,
+        BratRelationEdge,
+        CompiledActionTrajectory,
+        CompiledSE3Segment,
+        ContainerState,
+        GroupSplitResult,
+        HandPipetteState,
+        NonCommercialDatasetBlockedError,
+        PreconditionViolation,
+        UnassertedLicenseError,
+        VesselSloshBounds,
+        WetLabStateValidator,
+        WLPActionGraph,
+        compile_actions_to_se3_segments,
+        compute_vessel_slosh_bounds,
+        enforce_action_log_license_gate,
+        list_action_log_sources,
+        parse_finebio_action_log,
+        parse_wlp_action_graph,
+        slice_action_windows,
+        split_action_logs_by_group,
+    )
+
 from .calibration import (
     WELL_RADIUS_96_MM,
     WELL_RADIUS_384_MM,
@@ -204,8 +238,14 @@ from .trajectory import (
 )
 
 __all__ = [
+    "ACTION_LOG_SOURCE_REGISTRY",
+    "ActionLogLicenseError",
+    "ActionLogSourceSpec",
+    "ActionSequenceValidation",
+    "ActionWindow",
     "Arm2D",
     "ArmSE3",
+    "AtomicActionEvent",
     "BESSEL_XI_11",
     "BatchWellPlanResult",
     "BayesianHoleParticleFilter",
@@ -213,13 +253,27 @@ __all__ = [
     "BenchScene3D",
     "BentTipOpticalRunoutCompensator",
     "BentTipRunoutEstimate",
+    "BratEntitySpan",
+    "BratRelationEdge",
     "CalibrationSafetyDecision",
     "ClearVesselBevel",
+    "CompiledActionTrajectory",
+    "CompiledSE3Segment",
     "ConformalPoseResidualGate",
     "ContactWrench3D",
+    "ContainerState",
     "DeckCalibrationGuard",
     "FiducialRegistrationSE3",
+    "GroupSplitResult",
     "HAS_TORCH",
+    "HandPipetteState",
+    "NonCommercialDatasetBlockedError",
+    "PERMISSIVE_SPDX_LICENSES",
+    "PreconditionViolation",
+    "UnassertedLicenseError",
+    "VesselSloshBounds",
+    "WLPActionGraph",
+    "WetLabStateValidator",
     "WELL_RADIUS_384_MM",
     "WELL_RADIUS_96_MM",
     "DEFAULT_ARM",
@@ -305,8 +359,10 @@ __all__ = [
     "capsule_aabb_clearance_3d",
     "check_commercial_compliance",
     "check_whitney_jamming_wedging",
+    "compile_actions_to_se3_segments",
     "compute_bessel_slosh_omega",
     "compute_loo_conformal_residual",
+    "compute_vessel_slosh_bounds",
     "compute_viscous_slosh_damping",
     "convert_finebio_to_se3_plans",
     "design_input_shaper",
@@ -314,6 +370,7 @@ __all__ = [
     "edge_free_3d",
     "edge_free_se3",
     "edge_subdivision_count",
+    "enforce_action_log_license_gate",
     "eval_c3_blended_pieces",
     "evaluate_3d_coulomb_contact",
     "exp_se3",
@@ -331,6 +388,7 @@ __all__ = [
     "kabsch_umeyama_se3",
     "kinematic_sweep_bound_se3",
     "kinematic_tip_sweep_bound",
+    "list_action_log_sources",
     "list_datasets",
     "load_finebio_annotations",
     "load_lerobot_episode",
@@ -343,7 +401,9 @@ __all__ = [
     "min_clearance_se3",
     "parameterize_path",
     "parameterize_toppra",
+    "parse_finebio_action_log",
     "parse_well_ref",
+    "parse_wlp_action_graph",
     "path_length",
     "path_min_clearance",
     "path_min_clearance_se3",
@@ -376,10 +436,56 @@ __all__ = [
     "shortcut",
     "shortcut_se3",
     "simulate_nonlinear_bessel_slosh",
+    "slice_action_windows",
     "slosh_bond_number",
     "slosh_natural_frequency",
+    "split_action_logs_by_group",
     "trajectory_to_lerobot_tensors",
     "validate_lerobot_frame_tensors",
     "validate_opentrons_trajectory",
     "wrap_angle",
 ]
+
+_ACTION_LOG_EXPORTS = frozenset(
+    {
+        "ACTION_LOG_SOURCE_REGISTRY",
+        "PERMISSIVE_SPDX_LICENSES",
+        "ActionLogLicenseError",
+        "ActionLogSourceSpec",
+        "ActionSequenceValidation",
+        "ActionWindow",
+        "AtomicActionEvent",
+        "BratEntitySpan",
+        "BratRelationEdge",
+        "CompiledActionTrajectory",
+        "CompiledSE3Segment",
+        "ContainerState",
+        "GroupSplitResult",
+        "HandPipetteState",
+        "NonCommercialDatasetBlockedError",
+        "PreconditionViolation",
+        "UnassertedLicenseError",
+        "VesselSloshBounds",
+        "WetLabStateValidator",
+        "WLPActionGraph",
+        "compile_actions_to_se3_segments",
+        "compute_vessel_slosh_bounds",
+        "enforce_action_log_license_gate",
+        "list_action_log_sources",
+        "parse_finebio_action_log",
+        "parse_wlp_action_graph",
+        "slice_action_windows",
+        "split_action_logs_by_group",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _ACTION_LOG_EXPORTS:
+        from . import action_log_pipeline as _alp
+
+        val = getattr(_alp, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
