@@ -76,6 +76,17 @@ from .slosh_dynamics import (
 )
 from .trajectory import slosh_bond_number
 
+
+def _resolve_llm_model(model: "str | None") -> str:
+    """Return the explicit model name, else ``$LLM_MODEL``; no vendor model is assumed."""
+    resolved = model or os.environ.get("LLM_MODEL")
+    if not resolved:
+        raise ValueError(
+            "No LLM model configured: pass model=... or set the LLM_MODEL environment variable."
+        )
+    return resolved
+
+
 SCHEMA_VERSION: str = "autolab-protocol-dag/v1"
 
 ArmId = Literal["left_arm", "right_arm"]
@@ -3112,7 +3123,7 @@ class LLMBimanualBackend:
             url = (self.base_url or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
             url = f"{url}/chat/completions"
             body = {
-                "model": self.model or "gpt-4o-mini",
+                "model": _resolve_llm_model(self.model),
                 "temperature": 0.0,
                 "messages": [
                     {"role": "system", "content": sys_prompt},
@@ -3144,7 +3155,7 @@ class LLMBimanualBackend:
             key = self.api_key or os.environ.get("GEMINI_API_KEY", "")
             if not key:
                 raise BimanualCompilationError("GEMINI_API_KEY is required for provider='gemini'.")
-            model_name = self.model or "gemini-2.5-flash"
+            model_name = _resolve_llm_model(self.model)
             base = (
                 self.base_url
                 or f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
@@ -3176,7 +3187,7 @@ class LLMBimanualBackend:
                 raise BimanualCompilationError("ANTHROPIC_API_KEY is required for provider='anthropic'.")
             url = self.base_url or "https://api.anthropic.com/v1/messages"
             body = {
-                "model": self.model or "claude-3-5-sonnet-latest",
+                "model": _resolve_llm_model(self.model),
                 "max_tokens": 2048,
                 "temperature": 0.0,
                 "system": sys_prompt,
