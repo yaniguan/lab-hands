@@ -21,7 +21,7 @@ Replaces toy wide-funnel tactile models with physically grounded wet-lab contact
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 import numpy as np
@@ -113,6 +113,11 @@ class InsertionResult:
     spiral_probes: int = 0
     final_tilt_deg: float = 0.0
     posterior_std_mm: float = 0.0
+    observation_mode: str = "oracle"
+    captured: bool = False
+    capture_step: int = 0
+    capture_offset_mm: Optional[float] = None  # true tip-to-hole radius when capture was declared
+    false_capture: bool = False  # capture declared while the true tip was outside capture_radius_m
 
 
 def check_whitney_jamming_wedging(
@@ -725,8 +730,21 @@ def run_active_tactile_insertion(
     max_axial_force_n: float = 0.95,
     max_search_radius_m: float = 0.0045,  # 4.5 mm = half of 9.0 mm SBS 96-well pitch!
     enable_spiral_search: bool = True,
+    observation_mode: Literal["oracle", "wrench"] = "oracle",
+    wrench_sensor_spec: Optional[Any] = None,
+    contact_classifier: Optional[Any] = None,
+    observation_log: Optional[List[Tuple[np.ndarray, str, float]]] = None,
 ) -> InsertionResult:
     """Active Archimedean Spiral + Bayesian Particle Filter + 6-DoF Force/Torque Admittance insertion.
+
+    Observation (see `lab_hands.tactile_observation`):
+      - `observation_mode="oracle"` (default) branches on the simulator's `contact_state` label.
+        With `wrench_sensor_spec=None` this is the original behavior; with a spec, the controller's
+        force/moment reads go through the sensor model while the state stays oracle.
+      - `observation_mode="wrench"` replaces every `contact_state` / jam read by an
+        `AnalyticContactClassifier` estimate from the measured wrench and commanded depth
+        (`wrench_sensor_spec` defaults to `WrenchSensorSpec()`, `0.05 N` noise). Look-ahead probe
+        and push wrenches pass through the same sensor noise as the main step.
 
     1. Approaches vertically until guarded contact (`F_z > 0.08 N`) or bore entry.
     2. When refractive RGB-D error lands on the flat rim (`r > capture_radius_m`), `enable_spiral_search=True`
@@ -737,6 +755,70 @@ def run_active_tactile_insertion(
        shear `F_xy` and actively aligns tilt `theta -> 0` via moment feedback so Whitney jamming/wedging
        is eliminated during full `12 mm` bore seating!
     """
+    if observation_mode not in ("oracle", "wrench"):
+        raise ValueError(f"observation_mode must be 'oracle' or 'wrench', got {observation_mode!r}")
+    sensor = None
+    classifier = None
+    if observation_mode == "wrench" or wrench_sensor_spec is not None:
+        from .tactile_observation import AnalyticContactClassifier, WrenchSensor, WrenchSensorSpec
+
+        sensor = WrenchSensor(wrench_sensor_spec if wrench_sensor_spec is not None else WrenchSensorSpec(), rng)
+        if observation_mode == "wrench":
+            classifier = contact_classifier if contact_classifier is not None else AnalyticContactClassifier()
+    diag: Dict[str, Any] = {}
+    res = _run_active_tactile_insertion_impl(
+        visual_xy,
+        rng,
+        vessel=vessel,
+        arm=arm,
+        scene=scene,
+        start_q=start_q,
+        tilt_xy_rad=tilt_xy_rad,
+        friction_coeff=friction_coeff,
+        max_steps=max_steps,
+        compliance_gain_m_per_n=compliance_gain_m_per_n,
+        moment_gain_rad_per_nm=moment_gain_rad_per_nm,
+        max_axial_force_n=max_axial_force_n,
+        max_search_radius_m=max_search_radius_m,
+        enable_spiral_search=enable_spiral_search,
+        sensor=sensor,
+        classifier=classifier,
+        observation_log=observation_log,
+        diag=diag,
+    )
+    if "capture_step" not in diag:
+        return replace(res, observation_mode=observation_mode)
+    return replace(
+        res,
+        observation_mode=observation_mode,
+        captured=True,
+        capture_step=int(diag["capture_step"]),
+        capture_offset_mm=float(diag["capture_offset_mm"]),
+        false_capture=bool(diag["false_capture"]),
+    )
+
+
+def _run_active_tactile_insertion_impl(
+    visual_xy: Sequence[float] | np.ndarray,
+    rng: np.random.Generator,
+    *,
+    vessel: ClearVesselBevel,
+    arm: object,
+    scene: BenchScene,
+    start_q: Optional[Sequence[float] | np.ndarray],
+    tilt_xy_rad: Tuple[float, float],
+    friction_coeff: Optional[float],
+    max_steps: int,
+    compliance_gain_m_per_n: float,
+    moment_gain_rad_per_nm: float,
+    max_axial_force_n: float,
+    max_search_radius_m: float,
+    enable_spiral_search: bool,
+    sensor: Optional[Any],
+    classifier: Optional[Any],
+    observation_log: Optional[List[Tuple[np.ndarray, str, float]]],
+    diag: Dict[str, Any],
+) -> InsertionResult:
     vis = np.asarray(visual_xy, dtype=np.float64)
     center = np.asarray(vessel.center_xy, dtype=np.float64)
     init_err_mm = float(np.linalg.norm(vis - center)) * 1000.0
@@ -745,6 +827,37 @@ def run_active_tactile_insertion(
     bev_d = float(vessel.bevel_depth_m)  # type: ignore[arg-type]
     mu = float(vessel.friction_coeff if friction_coeff is None else friction_coeff)
     regime_name = "active_spiral_bayesian_tactile" if enable_spiral_search else "local_shear_admittance"
+    last_dx = np.zeros(2, dtype=np.float64)
+
+    def _measure(cw_true: ContactWrench3D, z_cmd: float, *, advance: bool) -> ContactWrench3D:
+        cw_meas = cw_true if sensor is None else sensor.observe(cw_true, advance=advance)
+        if observation_log is not None:
+            observation_log.append(
+                (np.asarray(cw_meas.force_xyz_n, dtype=np.float64).copy(), cw_true.contact_state, vessel.z_rim_m - z_cmd)
+            )
+        return cw_meas
+
+    def _observe_state(cw_meas: ContactWrench3D, z_cmd: float) -> Tuple[str, bool]:
+        """Contact state and jam flag the controller is allowed to see."""
+        if classifier is None:
+            return cw_meas.contact_state, bool(cw_meas.jammed or cw_meas.wedged)
+        st = classifier.classify(
+            cw_meas.force_xyz_n,
+            z_cmd_m=z_cmd,
+            z_rim_m=vessel.z_rim_m,
+            bevel_depth_m=bev_d,
+            motion_dir_xy=last_dx,
+        )
+        return st, st == "jammed"
+
+    def _contact(tip_xy: np.ndarray, z_cmd: float, *, look_ahead: bool) -> ContactWrench3D:
+        if sensor is None:
+            if look_ahead:
+                return evaluate_3d_coulomb_contact(
+                    tip_xy, z_cmd, tilt, vessel, friction_coeff=mu, rng=None, force_noise_n=0.0
+                )
+            return evaluate_3d_coulomb_contact(tip_xy, z_cmd, tilt, vessel, friction_coeff=mu, rng=rng)
+        return evaluate_3d_coulomb_contact(tip_xy, z_cmd, tilt, vessel, friction_coeff=mu, rng=None, force_noise_n=0.0)
 
     tilt = np.asarray(tilt_xy_rad, dtype=np.float64).copy()
     q = _init_arm_state(vis, vessel.z_rim_m + 0.001, tilt, arm, scene, start_q)
@@ -792,35 +905,44 @@ def run_active_tactile_insertion(
 
     for step_idx in range(1, max_steps + 1):
         tip = _tip_xy_from_q(q, arm)
-        cw = evaluate_3d_coulomb_contact(tip, z, tilt, vessel, friction_coeff=mu, rng=rng)
+        cw_true = _contact(tip, z, look_ahead=False)
+        cw = _measure(cw_true, z, advance=True)
+        obs_state, obs_jam = _observe_state(cw, z)
         f_xy = cw.force_xyz_n[:2]
         f_z = float(cw.force_xyz_n[2])
-        f_mag = float(np.linalg.norm(cw.force_xyz_n))
+        # Peak force telemetry always reports the true physical wrench
+        f_mag = float(np.linalg.norm(cw_true.force_xyz_n))
         peak_force = max(peak_force, f_mag)
-        peak_fz = max(peak_fz, f_z)
+        peak_fz = max(peak_fz, float(cw_true.force_xyz_n[2]))
 
-        if cw.wedged or cw.jammed:
+        if obs_jam:
             # Active tilt-admittance backoff & re-alignment attempt
-            wedged_flag = bool(cw.wedged)
+            wedged_flag = bool(cw_true.wedged)
             jammed_flag = True
             tilt = tilt * 0.45
             z = min(vessel.z_rim_m, z + 0.0006)
             continue
 
         # Detect capture into chamfer or bore!
-        if cw.contact_state in ("chamfer", "bore_free", "bore_one_point", "bore_two_point") and z <= vessel.z_rim_m + 1e-6:
+        if obs_state in ("chamfer", "bore", "bore_free", "bore_one_point", "bore_two_point") and z <= vessel.z_rim_m + 1e-6:
+            if not captured_hole and "capture_step" not in diag:
+                r_true = float(np.linalg.norm(tip - center))
+                diag["capture_step"] = step_idx
+                diag["capture_offset_mm"] = r_true * 1000.0
+                diag["false_capture"] = bool(r_true > cap_r)
             captured_hole = True
             pf.update_chamfer_or_bore(tip, inward_dir=(f_xy if float(np.linalg.norm(f_xy)) > 0.01 else None))
 
         # Handle flat-rim contact outside chamfer
-        if not captured_hole and cw.contact_state == "flat_rim":
+        if not captured_hole and obs_state == "flat_rim":
             pf.update_flat_rim(tip)
             if not enable_spiral_search:
                 # Local shear admittance has zero bevel gradient on flat rim -> stalls at F_z >= max_axial_force_n
                 z_push = z - 0.00035
-                cw_push = evaluate_3d_coulomb_contact(tip, z_push, tilt, vessel, friction_coeff=mu, rng=None, force_noise_n=0.0)
-                peak_force = max(peak_force, float(np.linalg.norm(cw_push.force_xyz_n)))
-                peak_fz = max(peak_fz, float(cw_push.force_xyz_n[2]))
+                cw_push_true = _contact(tip, z_push, look_ahead=True)
+                cw_push = _measure(cw_push_true, z_push, advance=False)
+                peak_force = max(peak_force, float(np.linalg.norm(cw_push_true.force_xyz_n)))
+                peak_fz = max(peak_fz, float(cw_push_true.force_xyz_n[2]))
                 if float(cw_push.force_xyz_n[2]) >= max_axial_force_n:
                     rim_stalled = True
                     return InsertionResult(
@@ -902,6 +1024,7 @@ def run_active_tactile_insertion(
                     final_tilt_deg=math.degrees(float(np.linalg.norm(tilt))),
                     posterior_std_mm=pf.posterior_std_m * 1000.0,
                 )
+            last_dx = blended_target - tip
             q = q_next
             # Probe gently at z_rim - 0.06 mm (~0.14 N preload) so dropping into chamfer is felt immediately!
             z = vessel.z_rim_m - 0.00006
@@ -916,7 +1039,7 @@ def run_active_tactile_insertion(
             d_tilt = moment_gain_rad_per_nm * cw.moment_xyz_nm[:2] - 0.35 * tilt
             tilt = tilt + np.clip(d_tilt, -0.008, 0.008)
 
-        if cw.contact_state == "chamfer" and mu >= math.tan(math.atan2(bev_d, max(1e-6, cap_r - vessel.bore_radius_m))):
+        if obs_state == "chamfer" and mu >= math.tan(math.atan2(bev_d, max(1e-6, cap_r - vessel.bore_radius_m))):
             # High-friction chamfer (>1.0): use Bayesian posterior center directly
             dx = np.clip(0.55 * (pf.posterior_mean - tip), -0.0008, 0.0008)
         elif shear_norm > 0.005:
@@ -927,24 +1050,27 @@ def run_active_tactile_insertion(
         if float(np.linalg.norm(dx)) > 1e-7:
             q_cand = _step_cartesian_xy(q, dx, arm, scene)
             if q_cand is not None:
+                last_dx = dx
                 q = q_cand
                 tip = _tip_xy_from_q(q, arm)
 
         # Guarded axial descent step
         dz = 0.00035 if z > vessel.z_rim_m - bev_d - 0.001 else 0.0016
         z_next = max(z_goal, z - dz)
-        cw_probe = evaluate_3d_coulomb_contact(tip, z_next, tilt, vessel, friction_coeff=mu, rng=None, force_noise_n=0.0)
+        cw_probe_true = _contact(tip, z_next, look_ahead=True)
+        cw_probe = _measure(cw_probe_true, z_next, advance=False)
+        probe_state, probe_jam = _observe_state(cw_probe, z_next)
         fz_probe = float(cw_probe.force_xyz_n[2])
 
-        if cw_probe.wedged or cw_probe.jammed:
+        if probe_jam:
             jammed_flag = True
-            wedged_flag = bool(cw_probe.wedged)
+            wedged_flag = bool(cw_probe_true.wedged)
             tilt = tilt * 0.40
             continue
 
         if fz_probe >= max_axial_force_n:
             # High normal force on chamfer: prioritize lateral centering before descending further
-            if cw_probe.contact_state == "chamfer":
+            if probe_state == "chamfer":
                 f_in_probe = cw_probe.force_xyz_n[:2]
                 if float(np.linalg.norm(f_in_probe)) > 1e-6:
                     dx_relief = np.clip(0.00045 * (f_in_probe / float(np.linalg.norm(f_in_probe))), -0.0008, 0.0008)
@@ -952,7 +1078,7 @@ def run_active_tactile_insertion(
                     if q_rel is not None:
                         q = q_rel
                 continue
-            peak_force = max(peak_force, fz_probe)
+            peak_force = max(peak_force, float(cw_probe_true.force_xyz_n[2]))
             rim_stalled = True
             continue
 
