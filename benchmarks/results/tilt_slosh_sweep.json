@@ -1,0 +1,491 @@
+{
+  "command": "python benchmarks/run_tilt_slosh_benchmark.py",
+  "schema": "lab-hands/tilt-slosh-sweep/v1",
+  "sweep": {
+    "arm": "ur5e",
+    "base_toppra_duration_s": 0.4112,
+    "benchmark": "tilt_compensation_vs_input_shaping_continuous_mismatch",
+    "clearance": {
+      "n_obstacles_checked": 1,
+      "nominal_path_min_clearance_full_scene_mm": 0.0,
+      "nominal_path_min_clearance_mm": 16.031,
+      "planner_margin_mm": 5.0,
+      "scene": "self-collision + obstacles the nominal stage-indexing move does not already penetrate",
+      "table_slab_checked": false
+    },
+    "criteria": {
+      "kill": false,
+      "kill_reasons": [],
+      "per_surrogate": {
+        "nominal": {
+          "clearance_above_planner_margin": true,
+          "corner384_over_0p70_pct": 0.0,
+          "corner_peak_below_0p70": false,
+          "overhead_at_least_10_points_lower": false,
+          "success": false,
+          "tilt_ZV_spill_le_ZVD": false,
+          "wilson_intervals_separated": true
+        },
+        "perturbed": {
+          "clearance_above_planner_margin": true,
+          "corner384_over_0p70_pct": 0.0,
+          "corner_peak_below_0p70": false,
+          "overhead_at_least_10_points_lower": false,
+          "success": false,
+          "tilt_ZV_spill_le_ZVD": false,
+          "wilson_intervals_separated": true
+        }
+      },
+      "success": false
+    },
+    "dt_s": 0.0029798954506041688,
+    "fill_fractions": [
+      0.25,
+      0.5,
+      0.75,
+      0.85
+    ],
+    "labware": [
+      "96_well",
+      "384_well"
+    ],
+    "liquids": [
+      "water",
+      "pbs_surfactant",
+      "glycerol_50pct"
+    ],
+    "max_fill_error": 0.25,
+    "omega_shift_per_fill_error": 0.72,
+    "published_pooled_baselines": {
+      "toppra_ZVD": {
+        "mean_cycle_overhead_pct": 20.17,
+        "spill_rate_pct": 8.33
+      },
+      "toppra_unshaped": {
+        "mean_cycle_overhead_pct": 0.0,
+        "spill_rate_pct": 16.67
+      }
+    },
+    "seed": 20261209,
+    "seeds_per_side": 10,
+    "summary_by_surrogate": {
+      "nominal": {
+        "tilt_ZV": {
+          "all_edges_free": true,
+          "all_ik_ok": true,
+          "corner384_n_trials": 240,
+          "corner384_over_0p70_pct": 0.0,
+          "corner384_over_0p70_trials": 0,
+          "max_center_eta_over_h_free": 0.9216,
+          "max_corner_eta_over_h_free": 1.3096,
+          "max_eta_over_h_free": 1.3096,
+          "max_joint_acc_ratio": 1.4726,
+          "max_joint_vel_ratio": 0.4834,
+          "max_tilt_deg": 2.9607,
+          "mean_center_eta_over_h_free": 0.3142,
+          "mean_corner_eta_over_h_free": 0.4626,
+          "mean_cycle_overhead_pct": 12.42,
+          "mean_duration_s": 0.4623,
+          "mean_eta_over_h_free": 0.4626,
+          "mean_residual_ringdown_mm": 0.1465,
+          "min_clearance_mm": 16.031,
+          "min_rate_gain": 0.119,
+          "n_trials": 480,
+          "spill_rate_pct": 12.5,
+          "spill_rate_wilson95_pct": [
+            9.84,
+            15.76
+          ],
+          "spills": 60
+        },
+        "tilt_only": {
+          "all_edges_free": true,
+          "all_ik_ok": true,
+          "corner384_n_trials": 240,
+          "corner384_over_0p70_pct": 8.33,
+          "corner384_over_0p70_trials": 20,
+          "max_center_eta_over_h_free": 1.3506,
+          "max_corner_eta_over_h_free": 1.7328,
+          "max_eta_over_h_free": 1.7328,
+          "max_joint_acc_ratio": 1.4654,
+          "max_joint_vel_ratio": 0.4987,
+          "max_tilt_deg": 1.4925,
+          "mean_center_eta_over_h_free": 0.4741,
+          "mean_corner_eta_over_h_free": 0.6215,
+          "mean_cycle_overhead_pct": 3.62,
+          "mean_duration_s": 0.4261,
+          "mean_eta_over_h_free": 0.6215,
+          "mean_residual_ringdown_mm": 0.2205,
+          "min_clearance_mm": 16.031,
+          "min_rate_gain": 0.0995,
+          "n_trials": 480,
+          "spill_rate_pct": 16.67,
+          "spill_rate_wilson95_pct": [
+            13.6,
+            20.26
+          ],
+          "spills": 80
+        },
+        "toppra_ZVD": {
+          "all_edges_free": true,
+          "all_ik_ok": true,
+          "corner384_n_trials": 240,
+          "corner384_over_0p70_pct": 0.0,
+          "corner384_over_0p70_trials": 0,
+          "max_center_eta_over_h_free": 0.9262,
+          "max_corner_eta_over_h_free": 1.1187,
+          "max_eta_over_h_free": 1.1187,
+          "max_tilt_deg": 0.0,
+          "mean_center_eta_over_h_free": 0.3349,
+          "mean_corner_eta_over_h_free": 0.4018,
+          "mean_cycle_overhead_pct": 19.64,
+          "mean_duration_s": 0.492,
+          "mean_eta_over_h_free": 0.4018,
+          "mean_residual_ringdown_mm": 0.0205,
+          "min_clearance_mm": 16.031,
+          "min_rate_gain": 1.0,
+          "n_trials": 480,
+          "spill_rate_pct": 6.88,
+          "spill_rate_wilson95_pct": [
+            4.94,
+            9.5
+          ],
+          "spills": 33
+        },
+        "toppra_unshaped": {
+          "all_edges_free": true,
+          "all_ik_ok": true,
+          "corner384_n_trials": 240,
+          "corner384_over_0p70_pct": 0.0,
+          "corner384_over_0p70_trials": 0,
+          "max_center_eta_over_h_free": 1.4677,
+          "max_corner_eta_over_h_free": 1.7534,
+          "max_eta_over_h_free": 1.7534,
+          "max_tilt_deg": 0.0,
+          "mean_center_eta_over_h_free": 0.5165,
+          "mean_corner_eta_over_h_free": 0.6205,
+          "mean_cycle_overhead_pct": 0.0,
+          "mean_duration_s": 0.4112,
+          "mean_eta_over_h_free": 0.6205,
+          "mean_residual_ringdown_mm": 0.1592,
+          "min_clearance_mm": 16.031,
+          "min_rate_gain": 1.0,
+          "n_trials": 480,
+          "spill_rate_pct": 16.67,
+          "spill_rate_wilson95_pct": [
+            13.6,
+            20.26
+          ],
+          "spills": 80
+        }
+      },
+      "perturbed": {
+        "tilt_ZV": {
+          "all_edges_free": true,
+          "all_ik_ok": true,
+          "corner384_n_trials": 240,
+          "corner384_over_0p70_pct": 0.0,
+          "corner384_over_0p70_trials": 0,
+          "max_center_eta_over_h_free": 0.8907,
+          "max_corner_eta_over_h_free": 1.2717,
+          "max_eta_over_h_free": 1.2717,
+          "max_joint_acc_ratio": 1.4726,
+          "max_joint_vel_ratio": 0.4834,
+          "max_tilt_deg": 2.9607,
+          "mean_center_eta_over_h_free": 0.3078,
+          "mean_corner_eta_over_h_free": 0.448,
+          "mean_cycle_overhead_pct": 12.42,
+          "mean_duration_s": 0.4623,
+          "mean_eta_over_h_free": 0.448,
+          "mean_residual_ringdown_mm": 0.1324,
+          "min_clearance_mm": 16.031,
+          "min_rate_gain": 0.119,
+          "n_trials": 480,
+          "spill_rate_pct": 12.5,
+          "spill_rate_wilson95_pct": [
+            9.84,
+            15.76
+          ],
+          "spills": 60
+        },
+        "tilt_only": {
+          "all_edges_free": true,
+          "all_ik_ok": true,
+          "corner384_n_trials": 240,
+          "corner384_over_0p70_pct": 0.0,
+          "corner384_over_0p70_trials": 0,
+          "max_center_eta_over_h_free": 1.2748,
+          "max_corner_eta_over_h_free": 1.6374,
+          "max_eta_over_h_free": 1.6374,
+          "max_joint_acc_ratio": 1.4654,
+          "max_joint_vel_ratio": 0.4987,
+          "max_tilt_deg": 1.4925,
+          "mean_center_eta_over_h_free": 0.4503,
+          "mean_corner_eta_over_h_free": 0.5879,
+          "mean_cycle_overhead_pct": 3.62,
+          "mean_duration_s": 0.4261,
+          "mean_eta_over_h_free": 0.5879,
+          "mean_residual_ringdown_mm": 0.1767,
+          "min_clearance_mm": 16.031,
+          "min_rate_gain": 0.0995,
+          "n_trials": 480,
+          "spill_rate_pct": 12.5,
+          "spill_rate_wilson95_pct": [
+            9.84,
+            15.76
+          ],
+          "spills": 60
+        },
+        "toppra_ZVD": {
+          "all_edges_free": true,
+          "all_ik_ok": true,
+          "corner384_n_trials": 240,
+          "corner384_over_0p70_pct": 0.0,
+          "corner384_over_0p70_trials": 0,
+          "max_center_eta_over_h_free": 0.915,
+          "max_corner_eta_over_h_free": 1.1029,
+          "max_eta_over_h_free": 1.1029,
+          "max_tilt_deg": 0.0,
+          "mean_center_eta_over_h_free": 0.3293,
+          "mean_corner_eta_over_h_free": 0.3936,
+          "mean_cycle_overhead_pct": 19.64,
+          "mean_duration_s": 0.492,
+          "mean_eta_over_h_free": 0.3936,
+          "mean_residual_ringdown_mm": 0.0257,
+          "min_clearance_mm": 16.031,
+          "min_rate_gain": 1.0,
+          "n_trials": 480,
+          "spill_rate_pct": 5.83,
+          "spill_rate_wilson95_pct": [
+            4.07,
+            8.3
+          ],
+          "spills": 28
+        },
+        "toppra_unshaped": {
+          "all_edges_free": true,
+          "all_ik_ok": true,
+          "corner384_n_trials": 240,
+          "corner384_over_0p70_pct": 0.0,
+          "corner384_over_0p70_trials": 0,
+          "max_center_eta_over_h_free": 1.3825,
+          "max_corner_eta_over_h_free": 1.6767,
+          "max_eta_over_h_free": 1.6767,
+          "max_tilt_deg": 0.0,
+          "mean_center_eta_over_h_free": 0.4884,
+          "mean_corner_eta_over_h_free": 0.5874,
+          "mean_cycle_overhead_pct": 0.0,
+          "mean_duration_s": 0.4112,
+          "mean_eta_over_h_free": 0.5874,
+          "mean_residual_ringdown_mm": 0.1296,
+          "min_clearance_mm": 16.031,
+          "min_rate_gain": 1.0,
+          "n_trials": 480,
+          "spill_rate_pct": 16.67,
+          "spill_rate_wilson95_pct": [
+            13.6,
+            20.26
+          ],
+          "spills": 80
+        }
+      }
+    },
+    "surrogates": {
+      "nominal": {
+        "cos_tilt_floor": 0.2,
+        "nonlinear_wall_stiffening": 0.18
+      },
+      "perturbed": {
+        "cos_tilt_floor": 0.0,
+        "nonlinear_wall_stiffening": 0.36
+      }
+    },
+    "tilt_ZV_max_tilt_deg": 2.961,
+    "tilt_law": {
+      "max_tilt_accel_deg_s2": 2700.0,
+      "max_tilt_deg": 15.0,
+      "max_tilt_rate_deg_s": 180.0,
+      "pad_s": 0.12,
+      "rate_mode": "scale",
+      "smoothing_sigma_s": 0.012
+    },
+    "tilt_only_max_tilt_deg": 1.493
+  },
+  "sweep_wall_time_s": 216.4,
+  "tilt_law_ablation_nominal_model": [
+    {
+      "controller": "toppra_unshaped",
+      "max_eta_over_h_free": 1.7534,
+      "n_conditions": 24,
+      "spills": 4
+    },
+    {
+      "controller": "toppra_ZV",
+      "max_eta_over_h_free": 1.1204,
+      "n_conditions": 24,
+      "spills": 3
+    },
+    {
+      "controller": "tilt_only",
+      "duration_s": 0.438,
+      "max_eta_over_h_free": 1.9808,
+      "max_tilt_accel_deg_s2": null,
+      "n_conditions": 24,
+      "rate_gain": 0.25,
+      "smoothing_sigma_s": 0.012,
+      "spills": 6
+    },
+    {
+      "controller": "tilt_ZV",
+      "max_eta_over_h_free": 1.2669,
+      "max_tilt_accel_deg_s2": null,
+      "n_conditions": 24,
+      "smoothing_sigma_s": 0.012,
+      "spills": 3
+    },
+    {
+      "controller": "tilt_only",
+      "duration_s": 0.4261,
+      "max_eta_over_h_free": 1.7328,
+      "max_tilt_accel_deg_s2": 2700.0,
+      "n_conditions": 24,
+      "rate_gain": 0.0995,
+      "smoothing_sigma_s": 0.012,
+      "spills": 4
+    },
+    {
+      "controller": "tilt_ZV",
+      "max_eta_over_h_free": 1.2284,
+      "max_tilt_accel_deg_s2": 2700.0,
+      "n_conditions": 24,
+      "smoothing_sigma_s": 0.012,
+      "spills": 3
+    },
+    {
+      "controller": "tilt_only",
+      "duration_s": 0.4142,
+      "max_eta_over_h_free": 1.7017,
+      "max_tilt_accel_deg_s2": 1000.0,
+      "n_conditions": 24,
+      "rate_gain": 0.0369,
+      "smoothing_sigma_s": 0.012,
+      "spills": 4
+    },
+    {
+      "controller": "tilt_ZV",
+      "max_eta_over_h_free": 1.1502,
+      "max_tilt_accel_deg_s2": 1000.0,
+      "n_conditions": 24,
+      "smoothing_sigma_s": 0.012,
+      "spills": 3
+    },
+    {
+      "controller": "tilt_only",
+      "duration_s": 0.5036,
+      "max_eta_over_h_free": 1.8669,
+      "max_tilt_accel_deg_s2": null,
+      "n_conditions": 24,
+      "rate_gain": 0.4132,
+      "smoothing_sigma_s": 0.025,
+      "spills": 6
+    },
+    {
+      "controller": "tilt_ZV",
+      "max_eta_over_h_free": 1.1568,
+      "max_tilt_accel_deg_s2": null,
+      "n_conditions": 24,
+      "smoothing_sigma_s": 0.025,
+      "spills": 2
+    },
+    {
+      "controller": "tilt_only",
+      "duration_s": 0.4976,
+      "max_eta_over_h_free": 1.8092,
+      "max_tilt_accel_deg_s2": 2700.0,
+      "n_conditions": 24,
+      "rate_gain": 0.2786,
+      "smoothing_sigma_s": 0.025,
+      "spills": 5
+    },
+    {
+      "controller": "tilt_ZV",
+      "max_eta_over_h_free": 1.1755,
+      "max_tilt_accel_deg_s2": 2700.0,
+      "n_conditions": 24,
+      "smoothing_sigma_s": 0.025,
+      "spills": 3
+    },
+    {
+      "controller": "tilt_only",
+      "duration_s": 0.4798,
+      "max_eta_over_h_free": 1.7292,
+      "max_tilt_accel_deg_s2": 1000.0,
+      "n_conditions": 24,
+      "rate_gain": 0.1032,
+      "smoothing_sigma_s": 0.025,
+      "spills": 4
+    },
+    {
+      "controller": "tilt_ZV",
+      "max_eta_over_h_free": 1.1459,
+      "max_tilt_accel_deg_s2": 1000.0,
+      "n_conditions": 24,
+      "smoothing_sigma_s": 0.025,
+      "spills": 3
+    },
+    {
+      "controller": "tilt_only",
+      "duration_s": 0.587,
+      "max_eta_over_h_free": 1.6766,
+      "max_tilt_accel_deg_s2": null,
+      "n_conditions": 24,
+      "rate_gain": 0.6257,
+      "smoothing_sigma_s": 0.04,
+      "spills": 4
+    },
+    {
+      "controller": "tilt_ZV",
+      "max_eta_over_h_free": 1.0137,
+      "max_tilt_accel_deg_s2": null,
+      "n_conditions": 24,
+      "smoothing_sigma_s": 0.04,
+      "spills": 1
+    },
+    {
+      "controller": "tilt_only",
+      "duration_s": 0.587,
+      "max_eta_over_h_free": 1.6766,
+      "max_tilt_accel_deg_s2": 2700.0,
+      "n_conditions": 24,
+      "rate_gain": 0.6177,
+      "smoothing_sigma_s": 0.04,
+      "spills": 4
+    },
+    {
+      "controller": "tilt_ZV",
+      "max_eta_over_h_free": 1.0137,
+      "max_tilt_accel_deg_s2": 2700.0,
+      "n_conditions": 24,
+      "smoothing_sigma_s": 0.04,
+      "spills": 1
+    },
+    {
+      "controller": "tilt_only",
+      "duration_s": 0.5692,
+      "max_eta_over_h_free": 1.6818,
+      "max_tilt_accel_deg_s2": 1000.0,
+      "n_conditions": 24,
+      "rate_gain": 0.2288,
+      "smoothing_sigma_s": 0.04,
+      "spills": 4
+    },
+    {
+      "controller": "tilt_ZV",
+      "max_eta_over_h_free": 1.0783,
+      "max_tilt_accel_deg_s2": 1000.0,
+      "n_conditions": 24,
+      "smoothing_sigma_s": 0.04,
+      "spills": 2
+    }
+  ]
+}

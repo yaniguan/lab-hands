@@ -250,11 +250,15 @@ def simulate_nonlinear_bessel_slosh(
     include_capillary_dispersion: bool = False,
     ringdown_time_s: float = 0.25,
     nonlinear_wall_stiffening: float = 0.18,
+    cos_tilt_floor: float = 0.20,
 ) -> NonlinearSloshEval:
     """Integrate 2D coupled nonlinear spherical-pendulum / Bessel `(1,1)` ODE across `K` wells.
 
     Accepts `well_accels_3d_m_s2` of shape `(T, K, 3)` (or `(T, 3)` / `(T, 2)`), representing
     effective container acceleration `(a_x, a_y, a_z)` in local plate coordinates.
+
+    `cos_tilt_floor` clamps `cos(theta_x) * cos(theta_y)` in the meniscus-rise read-out; set it to
+    `0.0` to remove the clamp (surrogate-perturbation checks).
     """
     arr = np.asarray(well_accels_3d_m_s2, dtype=np.float64)
     if arr.ndim == 2:
@@ -411,7 +415,7 @@ def simulate_nonlinear_bessel_slosh(
             wx = wx + sixth_h * (k1_wx + 2.0 * k2_wx + 2.0 * k3_wx + k4_wx)
             wy = wy + sixth_h * (k1_wy + 2.0 * k2_wy + 2.0 * k3_wy + k4_wy)
 
-        cos_tilt = np.maximum(0.20, np.cos(tx) * np.cos(ty))
+        cos_tilt = np.maximum(float(cos_tilt_floor), np.cos(tx) * np.cos(ty))
         tan_tilt = np.sqrt(np.maximum(0.0, 1.0 - cos_tilt * cos_tilt)) / cos_tilt
         eta_w = R * tan_tilt * (1.0 + 0.22 * aspect_r_over_h * tan_tilt) * surfactant_pinning_scale
         peak_per_well = np.maximum(peak_per_well, eta_w)
