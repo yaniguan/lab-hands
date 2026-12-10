@@ -131,6 +131,24 @@ python scripts/fetch_open_datasets.py --dataset autobio_pipette_mujoco --max-row
 
 Licenses marked **non-commercial** are fine for research but blocked automatically when `--commercial-only` or `check_commercial_compliance()` is active.
 
+## Wet-Lab Atomic Manipulation Action-Log Pipeline (`lab_hands/action_log_pipeline.py`)
+
+`lab_hands/action_log_pipeline.py` (`python -m lab_hands.action_log_pipeline`) and `scripts/fetch_action_logs.py` bridge human wet-lab action transcripts and protocol action graphs into verified slosh-safe `SE(3)` robot motion segments:
+
+- **Dual-Corpus Ingestor (`FineBio` + `WLP`)**:
+  - **WLP (`Wet Lab Protocol Corpus`, `Apache-2.0` / `CC-BY-4.0` / `MIT`, [chaitanya2334/WLP-Dataset](https://github.com/chaitanya2334/WLP-Dataset))**: Parses brat Standoff `.ann`/`.txt` entity, event (`E`-line), and role-relation (`R`-line) graphs as well as JSON/JSONL protocol action graphs (`parse_wlp_action_graph`).
+  - **FineBio ([aistairc/FineBio](https://github.com/aistairc/FineBio), CVPR 2024 / IJCV 2025, `doi:10.1007/s11263-025-02523-2`)**: Parses timestamped hierarchical atomic manipulation logs (`start_sec`, `end_sec`, `task_label`, `atomic_verb`, `manipulated_object`, `affected_object`, `hand_side`, `view_id`) across TSV/TXT transcripts and ActionFormer JSON/JSONL records (`parse_finebio_action_log`).
+- **Fail-Closed `LicenseRef-FineBio-NC` & `UNASSERTED` Gate (`enforce_action_log_license_gate`)**:
+  - FineBio carries `LicenseRef-FineBio-NC` (`commercial_use_ok=False`, `redistribution_ok=False`; zero FineBio annotations or videos are ever committed to git). Default calls (`commercial_only=True` or `allow_non_commercial=False`) raise `NonCommercialDatasetBlockedError` unless the caller explicitly opts in with `allow_non_commercial=True` and `commercial_only=False` for academic benchmarking. Missing or `UNASSERTED` SPDX licenses always raise `UnassertedLicenseError`.
+- **Physical Precondition & State Validator (`WetLabStateValidator`)**: Tracks per-container (`is_open`, `volume_ul`, `reagents`, `on_rack`) and per-hand/pipette (`has_tip`, `tip_contaminated`, `held_volume_ul`, `held_object`) state transitions, emitting structured `PreconditionViolation` diagnostics for pipetting into closed caps, liquid contact without an attached tip, reusing a contaminated tip across distinct reagent containers (unless explicitly mixing the same vessel), agitating (`vortex`/`shake`/`centrifuge`/`invert`) an uncapped vessel, or overlapping same-hand timestamps.
+- **`SE(3)` Slosh-Safe Compiler & Leak-Free Group Split (`compile_actions_to_se3_segments`, `split_action_logs_by_group`)**: Lowers validated sequences onto 6-DoF `UR5eArm` or 7-DoF `PandaArm` trajectories (`kinematics_se3.py` + `slosh_dynamics.py`) with `EI` Bessel input shaping and strictly tighter lateral acceleration and tool-tilt bounds when transporting uncapped liquid-filled vessels vs capped vessels, paired with leak-free `participant_id` / `protocol_id` train/val/test splitting.
+
+```bash
+python -m lab_hands.action_log_pipeline --list-sources
+python -m lab_hands.action_log_pipeline --demo-wlp
+python scripts/fetch_action_logs.py --source wlp --max-protocols 2
+```
+
 ## Open-source repos
 
 Stars as of 2026-11-18.
@@ -241,6 +259,7 @@ lab-hands/
 │   ├── data/
 │   │   └── opentrons_labware_v1.json # Synced opentrons-shared-data v1 Z/bottom/tip definitions
 │   ├── __init__.py               # Public package exports
+│   ├── action_log_pipeline.py    # WLP & FineBio action-log gate, state validator & SE(3) slosh compiler
 │   ├── collision.py              # 2D & 3D multi-link capsule-AABB clearance & Lipschitz swept checks
 │   ├── datasets.py               # OpenManipulationDataset registry, UR5e/Franka LeRobot & FineBio audits
 │   ├── kinematics.py             # UR5e/Franka published DH models, Arm2D/ArmSE3 & joint limits
@@ -255,10 +274,12 @@ lab-hands/
 │   ├── LabHandsLean.lean         # Lean 4 proofs for 6-DoF swept clearance, Whitney non-wedging & shapers
 │   └── README.md
 ├── scripts/
+│   ├── fetch_action_logs.py      # WLP action-graph fetcher with SHA-256 manifest & FineBio NC gate
 │   ├── fetch_open_datasets.py    # CLI for dataset listing, SPDX commercial checks & HF/FineBio sample pulls
 │   └── sync_opentrons_labware.py # Syncs 24 catalog entries from opentrons-shared-data v1
 ├── tests/
 │   ├── fixtures/                 # Real AutoBio UR5e (MIT) & DROID Franka (CC-BY-4.0) episode fixtures
+│   ├── test_action_log_pipeline.py # License gate, FineBio/WLP parsers, preconditions & SE(3) slosh tests
 │   ├── test_audit_issues_34_37.py# Acceptance-criteria tests for #34..#37
 │   ├── test_autolab_wire.py      # autolab-wire/v1 L1 requested-clearance & validation tests
 │   ├── test_community_extensions.py
