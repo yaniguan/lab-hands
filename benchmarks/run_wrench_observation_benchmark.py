@@ -1,12 +1,14 @@
 """Oracle contact labels vs wrench-only observation for the active spiral tactile insertion.
 
 Writes `benchmarks/results/tactile_wrench_observation.json` with:
-1. The fixed-seed grid from `benchmark_wrench_observation`: oracle vs wrench observation at force
-   noise 0.0015, 0.01, 0.05, 0.2 and 0.5 N, a 0.05 N/s bias-drift cell at 0.05 N, a 10-sample
-   averaged cell at 0.05 N, and an out-of-range 4.0-6.0 mm offset band at 0.05 N.
+1. The fixed-seed grid from `benchmark_wrench_observation`: oracle, wrench (one-sample capture
+   latch) and sequential (CUSUM / SPRT capture gate) observation at force noise 0.0015, 0.01, 0.05,
+   0.2 and 0.5 N, a 0.05 N/s bias-drift cell at 0.05 N, a 10-sample averaged cell at 0.05 N, and an
+   out-of-range 4.0-6.0 mm offset band at 0.05 N.
 2. `threshold_sweep`: wrench-mode cells at 0.05 N across classifier `k_sigma` settings, to check
    whether any threshold setting rescues wrench mode.
-3. `criteria`: the success / kill evaluation from the issue at 0.05 N.
+3. `criteria`: the success / kill evaluation of the wrench rows at 0.05 N.
+4. `sequential_criteria`: sequential vs wrench at 0.01 N and at 0.05 N with 10-sample averaging.
 
 Usage:
     python benchmarks/run_wrench_observation_benchmark.py              # 500 trials per cell
@@ -29,6 +31,7 @@ if str(REPO_ROOT) not in sys.path:
 from lab_hands.tactile_observation import (  # noqa: E402
     benchmark_wrench_observation,
     calibrate_contact_classifier,
+    evaluate_sequential_criteria,
     evaluate_wrench_criteria,
 )
 
@@ -54,6 +57,7 @@ def main(argv=None) -> int:
             drift_variant=None,
             averaged_variant=None,
             out_of_range_mm=None,
+            modes=("wrench",),
         )
         cell = next(c for c in r["cells"] if c["mode"] == "wrench")
         sweep.append({"k_sigma": k, **cell})
@@ -62,6 +66,7 @@ def main(argv=None) -> int:
     result["criteria"]["any_threshold_meets_kill_floor"] = any(
         c["success_rate_pct"] >= 70.0 and c["false_capture_rate_pct"] <= 10.0 for c in sweep
     )
+    result["sequential_criteria"] = evaluate_sequential_criteria(result)
     result["command"] = "python benchmarks/run_wrench_observation_benchmark.py" + (
         "" if args.trials == 500 else f" --trials {args.trials}"
     )
@@ -73,6 +78,7 @@ def main(argv=None) -> int:
     for c in sweep:
         print(f"k_sigma={c['k_sigma']}: success {c['success_rate_pct']}% false_capture {c['false_capture_rate_pct']}%")
     print("criteria:", json.dumps(result["criteria"]))
+    print("sequential_criteria:", json.dumps(result["sequential_criteria"]))
     print(f"wrote {args.out} in {result['elapsed_s']} s")
     return 0
 

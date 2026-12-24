@@ -118,6 +118,7 @@ class InsertionResult:
     capture_step: int = 0
     capture_offset_mm: Optional[float] = None  # true tip-to-hole radius when capture was declared
     false_capture: bool = False  # capture declared while the true tip was outside capture_radius_m
+    unlatch_count: int = 0  # captures withdrawn by the sequential test after the rim was detected again
 
 
 def check_whitney_jamming_wedging(
@@ -730,10 +731,11 @@ def run_active_tactile_insertion(
     max_axial_force_n: float = 0.95,
     max_search_radius_m: float = 0.0045,  # 4.5 mm = half of 9.0 mm SBS 96-well pitch!
     enable_spiral_search: bool = True,
-    observation_mode: Literal["oracle", "wrench"] = "oracle",
+    observation_mode: Literal["oracle", "wrench", "sequential"] = "oracle",
     wrench_sensor_spec: Optional[Any] = None,
     contact_classifier: Optional[Any] = None,
     observation_log: Optional[List[Tuple[np.ndarray, str, float]]] = None,
+    sequential_test: Optional[Any] = None,
 ) -> InsertionResult:
     """Active Archimedean Spiral + Bayesian Particle Filter + 6-DoF Force/Torque Admittance insertion.
 
@@ -745,6 +747,10 @@ def run_active_tactile_insertion(
         `AnalyticContactClassifier` estimate from the measured wrench and commanded depth
         (`wrench_sensor_spec` defaults to `WrenchSensorSpec()`, `0.05 N` noise). Look-ahead probe
         and push wrenches pass through the same sensor noise as the main step.
+      - `observation_mode="sequential"` is `"wrench"` observation with capture gated by a
+        `SequentialCaptureTest` (`sequential_test`, default `SequentialCaptureTest()` matched to the
+        sensor noise): capture latches only once the accumulated opening-vs-rim evidence crosses the
+        SPRT boundary, and un-latches if the rim is detected again above the chamfer throat.
 
     1. Approaches vertically until guarded contact (`F_z > 0.08 N`) or bore entry.
     2. When refractive RGB-D error lands on the flat rim (`r > capture_radius_m`), `enable_spiral_search=True`
@@ -755,16 +761,27 @@ def run_active_tactile_insertion(
        shear `F_xy` and actively aligns tilt `theta -> 0` via moment feedback so Whitney jamming/wedging
        is eliminated during full `12 mm` bore seating!
     """
-    if observation_mode not in ("oracle", "wrench"):
-        raise ValueError(f"observation_mode must be 'oracle' or 'wrench', got {observation_mode!r}")
+    if observation_mode not in ("oracle", "wrench", "sequential"):
+        raise ValueError(f"observation_mode must be 'oracle', 'wrench' or 'sequential', got {observation_mode!r}")
     sensor = None
     classifier = None
-    if observation_mode == "wrench" or wrench_sensor_spec is not None:
-        from .tactile_observation import AnalyticContactClassifier, WrenchSensor, WrenchSensorSpec
+    seq_state = None
+    if observation_mode != "oracle" or wrench_sensor_spec is not None:
+        from .tactile_observation import (
+            AnalyticContactClassifier,
+            SequentialCaptureState,
+            SequentialCaptureTest,
+            WrenchSensor,
+            WrenchSensorSpec,
+        )
 
-        sensor = WrenchSensor(wrench_sensor_spec if wrench_sensor_spec is not None else WrenchSensorSpec(), rng)
-        if observation_mode == "wrench":
+        spec = wrench_sensor_spec if wrench_sensor_spec is not None else WrenchSensorSpec()
+        sensor = WrenchSensor(spec, rng)
+        if observation_mode != "oracle":
             classifier = contact_classifier if contact_classifier is not None else AnalyticContactClassifier()
+        if observation_mode == "sequential":
+            test = sequential_test if sequential_test is not None else SequentialCaptureTest().for_sensor(spec)
+            seq_state = SequentialCaptureState(test)
     diag: Dict[str, Any] = {}
     res = _run_active_tactile_insertion_impl(
         visual_xy,
@@ -785,12 +802,15 @@ def run_active_tactile_insertion(
         classifier=classifier,
         observation_log=observation_log,
         diag=diag,
+        seq=seq_state,
     )
+    n_unlatch = 0 if seq_state is None else int(seq_state.unlatch_count)
     if "capture_step" not in diag:
-        return replace(res, observation_mode=observation_mode)
+        return replace(res, observation_mode=observation_mode, unlatch_count=n_unlatch)
     return replace(
         res,
         observation_mode=observation_mode,
+        unlatch_count=n_unlatch,
         captured=True,
         capture_step=int(diag["capture_step"]),
         capture_offset_mm=float(diag["capture_offset_mm"]),
@@ -818,6 +838,7 @@ def _run_active_tactile_insertion_impl(
     classifier: Optional[Any],
     observation_log: Optional[List[Tuple[np.ndarray, str, float]]],
     diag: Dict[str, Any],
+    seq: Optional[Any] = None,
 ) -> InsertionResult:
     vis = np.asarray(visual_xy, dtype=np.float64)
     center = np.asarray(vessel.center_xy, dtype=np.float64)
@@ -922,6 +943,26 @@ def _run_active_tactile_insertion_impl(
             tilt = tilt * 0.45
             z = min(vessel.z_rim_m, z + 0.0006)
             continue
+
+        if seq is not None:
+            # Sequential capture gate: below the rim plane the per-sample label is replaced by the
+            # accumulated opening-vs-rim evidence; above it a contact label cannot mean capture.
+            below_rim = vessel.z_rim_m - z
+            if not captured_hole:
+                if below_rim <= 0.0:
+                    if obs_state not in ("free", "flat_rim"):
+                        obs_state = "free"
+                elif seq.update_open(cw.force_xyz_n, below_rim):
+                    seq.latch()
+                    obs_state = "chamfer" if obs_state == "chamfer" else "bore"
+                elif seq.should_dwell():
+                    continue
+                else:
+                    obs_state = "flat_rim"
+            elif 0.0 < below_rim <= bev_d and seq.update_rim(cw.force_xyz_n, below_rim):
+                seq.unlatch()
+                captured_hole = False
+                obs_state = "flat_rim"
 
         # Detect capture into chamfer or bore!
         if obs_state in ("chamfer", "bore", "bore_free", "bore_one_point", "bore_two_point") and z <= vessel.z_rim_m + 1e-6:
@@ -1066,6 +1107,20 @@ def _run_active_tactile_insertion_impl(
             jammed_flag = True
             wedged_flag = bool(cw_probe_true.wedged)
             tilt = tilt * 0.40
+            continue
+
+        below_next = vessel.z_rim_m - z_next
+        if (
+            seq is not None
+            and captured_hole
+            and 0.0 < below_next <= bev_d
+            and seq.update_rim(cw_probe.force_xyz_n, below_next)
+        ):
+            # Rim felt again before seating: withdraw the capture and resume the spiral search
+            seq.unlatch()
+            captured_hole = False
+            pf.update_flat_rim(tip)
+            z = vessel.z_rim_m - 0.00006
             continue
 
         if fz_probe >= max_axial_force_n:

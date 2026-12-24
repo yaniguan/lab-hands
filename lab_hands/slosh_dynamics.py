@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .collision import DEFAULT_SCENE_3D, BenchScene3D, edge_free_se3
+from .collision import DEFAULT_SCENE_3D, BenchScene3D, batch_min_clearance_se3, edge_free_se3, in_collision_se3
 from .kinematics import PoseSE3
 from .kinematics_se3 import DEFAULT_UR5E, SerialChainSE3
 from .planner import rrt_connect_se3, shortcut_se3
@@ -758,6 +758,86 @@ def build_minimum_jerk_se3_trajectory(
 # ---------------------------------------------------------------------------
 
 
+# Plate poses of the stage-indexing move: 90 mm deck step (20 mm x, 90 mm y) plus 18 deg wrist yaw
+STAGE_INDEXING_START_POSE = PoseSE3(xyz=(0.24, -0.045, 0.26), rpy=(0.0, 0.0, -0.16))
+STAGE_INDEXING_GOAL_POSE = PoseSE3(xyz=(0.26, 0.045, 0.26), rpy=(0.0, 0.0, 0.16))
+STAGE_INDEXING_QD_CAP = 3.1
+STAGE_INDEXING_QDD_MAX = np.array([18.0, 18.0, 19.0, 25.0, 25.0, 28.0], dtype=np.float64)
+STAGE_INDEXING_QDDD_MAX = np.array([520.0, 520.0, 550.0, 720.0, 720.0, 780.0], dtype=np.float64)
+
+
+@dataclass(frozen=True)
+class StageIndexingMove:
+    """Collision-checked stage-indexing move plus the clearance record reported by the benchmarks."""
+
+    toppra: ToppraTrajectory
+    q_start: np.ndarray
+    q_goal: np.ndarray
+    raw_path_waypoints: int
+    min_clearance_full_scene_m: float  # over every TOPP-RA sample, all obstacles + table slab
+    table_slab_checked: bool
+    planner_margin_m: float
+
+    def clearance_record(self) -> Dict[str, Any]:
+        return {
+            "planner": "rrt_connect_se3 + shortcut_se3",
+            "planner_fallback": False,
+            "raw_path_waypoints": int(self.raw_path_waypoints),
+            "min_clearance_full_scene_mm": round(1000.0 * self.min_clearance_full_scene_m, 3),
+            "table_slab_checked": bool(self.table_slab_checked),
+            "planner_margin_mm": round(1000.0 * self.planner_margin_m, 3),
+        }
+
+
+def plan_stage_indexing_move(
+    rng: np.random.Generator,
+    *,
+    arm: SerialChainSE3 = DEFAULT_UR5E,
+    scene_3d: BenchScene3D = DEFAULT_SCENE_3D,
+) -> StageIndexingMove:
+    """Plan and TOPP-RA time the UR5e stage-indexing slosh move in `scene_3d` (table slab included).
+
+    Start and goal IK are restricted to collision-free solutions and the path is planned with
+    RRT-Connect. Raises `RuntimeError` instead of falling back to the straight start-goal chord when
+    an endpoint is in collision, the planner fails, or the timed trajectory dips below the planner
+    margin anywhere along its samples.
+    """
+    free_fn = lambda q: not in_collision_se3(q, arm, scene_3d)  # noqa: E731
+    ik_start = arm.dls_ik(STAGE_INDEXING_START_POSE, collision_free_fn=free_fn)
+    ik_goal = arm.dls_ik(STAGE_INDEXING_GOAL_POSE, q_seed=ik_start.q, collision_free_fn=free_fn)
+    for name, res in (("start", ik_start), ("goal", ik_goal)):
+        if not res.success or in_collision_se3(res.q, arm, scene_3d):
+            raise RuntimeError(f"stage-indexing {name} pose has no collision-free IK solution")
+    raw_path = rrt_connect_se3(ik_start.q, ik_goal.q, rng, arm=arm, scene_3d=scene_3d, iters=250)
+    if raw_path is None:
+        raise RuntimeError("rrt_connect_se3 found no collision-free stage-indexing path")
+    smooth_path = shortcut_se3(raw_path, rng, arm=arm, scene_3d=scene_3d, tries=25)
+    topp = parameterize_toppra(
+        smooth_path,
+        qd_max=np.minimum(arm.qd_max, STAGE_INDEXING_QD_CAP),
+        qdd_max=STAGE_INDEXING_QDD_MAX,
+        qddd_max=STAGE_INDEXING_QDDD_MAX,
+        dt_s=0.0025,
+        max_blend_radius=0.15,
+        edge_free_fn=lambda a, b: edge_free_se3(a, b, arm, scene_3d),
+    )
+    min_clear = float(np.min(batch_min_clearance_se3(topp.q, arm, scene_3d)))
+    if min_clear < scene_3d.margin_m:
+        raise RuntimeError(
+            f"stage-indexing trajectory clearance {1000.0 * min_clear:.3f} mm is below the "
+            f"{1000.0 * scene_3d.margin_m:.3f} mm planner margin"
+        )
+    return StageIndexingMove(
+        toppra=topp,
+        q_start=np.asarray(ik_start.q, dtype=np.float64),
+        q_goal=np.asarray(ik_goal.q, dtype=np.float64),
+        raw_path_waypoints=len(raw_path),
+        min_clearance_full_scene_m=min_clear,
+        table_slab_checked=bool(scene_3d.include_table_slab),
+        planner_margin_m=float(scene_3d.margin_m),
+    )
+
+
 def run_factorial_slosh_benchmark(
     *,
     fill_fractions: Sequence[float] = (0.25, 0.50, 0.75, 0.85),
@@ -778,25 +858,11 @@ def run_factorial_slosh_benchmark(
     """
     rng = np.random.default_rng(seed)
 
-    # Brisk 6-DoF UR5e microplate stage-indexing transfer (90 mm deck step + 18 deg wrist yaw in ~0.21 s,
-    # directly exciting the fundamental 72..100 rad/s Bessel slosh mode across all corner wells!)
-    q_start = arm.dls_ik(PoseSE3(xyz=(0.24, -0.045, 0.26), rpy=(0.0, 0.0, -0.16))).q
-    q_goal = arm.dls_ik(PoseSE3(xyz=(0.26, 0.045, 0.26), rpy=(0.0, 0.0, 0.16)), q_seed=q_start).q
-    raw_path = rrt_connect_se3(q_start, q_goal, rng, arm=arm, scene_3d=scene_3d, iters=250)
-    if raw_path is None:
-        raw_path = [q_start, q_goal]
-    smooth_path = shortcut_se3(raw_path, rng, arm=arm, scene_3d=scene_3d, tries=25)
-
-    # High-speed stage-indexing cobot bounds (~0.40 s cycle where accel/decel pulses constructively excite slosh)
-    base_topp = parameterize_toppra(
-        smooth_path,
-        qd_max=np.minimum(arm.qd_max, 3.1),
-        qdd_max=np.array([18.0, 18.0, 19.0, 25.0, 25.0, 28.0], dtype=np.float64),
-        qddd_max=np.array([520.0, 520.0, 550.0, 720.0, 720.0, 780.0], dtype=np.float64),
-        dt_s=0.0025,
-        max_blend_radius=0.15,
-        edge_free_fn=lambda a, b: edge_free_se3(a, b, arm, scene_3d),
-    )
+    # Brisk 6-DoF UR5e microplate stage-indexing transfer (90 mm deck step + 18 deg wrist yaw, timed at
+    # high-speed cobot bounds so the accel/decel pulses excite the fundamental Bessel slosh mode),
+    # planned collision-free in `scene_3d` including the table slab.
+    move = plan_stage_indexing_move(rng, arm=arm, scene_3d=scene_3d)
+    base_topp = move.toppra
 
     # Precompute exact path-space 3D kinematic coefficients along s in [0, s_total] once!
     # Because q = q(s), qd = q'(s)*sd, qdd = q'(s)*sdd + q''(s)*sd^2:
@@ -1104,6 +1170,7 @@ def run_factorial_slosh_benchmark(
         "benchmark": "6dof_ur5e_nonlinear_bessel_input_shaping_factorial",
         "arm": arm.name,
         "base_toppra_duration_s": round(base_topp.duration_s, 4),
+        "clearance": move.clearance_record(),
         "fill_fractions": list(fill_fractions),
         "liquids": [asdict(LIQUID_CATALOG[k]) for k in liquid_ids],
         "labware": list(labware_ids),
@@ -1120,11 +1187,16 @@ __all__ = [
     "LabwareSloshSpec",
     "LiquidPhysicalSpec",
     "NonlinearSloshEval",
+    "STAGE_INDEXING_GOAL_POSE",
+    "STAGE_INDEXING_QDD_MAX",
+    "STAGE_INDEXING_START_POSE",
     "ShaperKind",
+    "StageIndexingMove",
     "build_minimum_jerk_se3_trajectory",
     "compute_bessel_slosh_omega",
     "compute_viscous_slosh_damping",
     "design_input_shaper",
+    "plan_stage_indexing_move",
     "residual_vibration_ratio",
     "run_factorial_slosh_benchmark",
     "shape_joint_trajectory",

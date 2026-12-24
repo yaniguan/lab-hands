@@ -134,7 +134,8 @@ def test_benchmark_smoke_and_criteria():
         out_of_range_mm=(4.0, 6.0),
     )
     assert {(c["sensor"], c["mode"]) for c in res["cells"]} >= {("noise_0.05N", "wrench"), ("noise_0.0015N", "oracle")}
-    assert len(res["out_of_range"]) == 2
+    assert len(res["out_of_range"]) == 3
+    assert {c["mode"] for c in res["out_of_range"]} == {"oracle", "wrench", "sequential"}
     for c in res["cells"]:
         lo, hi = c["success_wilson95_pct"]
         assert lo <= c["success_rate_pct"] <= hi
