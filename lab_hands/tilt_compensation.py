@@ -43,34 +43,34 @@ from .collision import (
     batch_min_clearance_se3,
     edge_free_se3,
 )
-from .kinematics import PoseSE3
 from .kinematics_se3 import DEFAULT_UR5E, SerialChainSE3
-from .planner import rrt_connect_se3, shortcut_se3
 from .slosh_dynamics import (
     GRAVITY_M_S2,
     LABWARE_SLOSH_SPECS,
     LIQUID_CATALOG,
+    STAGE_INDEXING_QDD_MAX,
     compute_bessel_slosh_omega,
     compute_viscous_slosh_damping,
     design_input_shaper,
+    plan_stage_indexing_move,
     shape_toppra_trajectory,
     simulate_nonlinear_bessel_slosh,
 )
 from .stats import intervals_overlap, wilson_interval_pct
-from .toppra import ToppraTrajectory, parameterize_toppra
+from .toppra import ToppraTrajectory
 
 G_UP = np.array([0.0, 0.0, GRAVITY_M_S2], dtype=np.float64)
 
 # Published pooled +-25% mismatch baselines (benchmarks/results/frontier_benchmark_summary.json)
 PUBLISHED_POOLED_BASELINES: Dict[str, Dict[str, float]] = {
-    "toppra_unshaped": {"spill_rate_pct": 16.67, "mean_cycle_overhead_pct": 0.0},
-    "toppra_ZVD": {"spill_rate_pct": 8.33, "mean_cycle_overhead_pct": 20.17},
+    "toppra_unshaped": {"spill_rate_pct": 12.5, "mean_cycle_overhead_pct": 0.0},
+    "toppra_ZVD": {"spill_rate_pct": 0.0, "mean_cycle_overhead_pct": 18.19},
 }
 
 SWEEP_CONTROLLERS: Tuple[str, ...] = ("toppra_unshaped", "toppra_ZVD", "tilt_only", "tilt_ZV")
 
-# Joint acceleration bounds used by the factorial stage-indexing TOPP-RA move
-STAGE_INDEXING_QDD_MAX = np.array([18.0, 18.0, 19.0, 25.0, 25.0, 28.0], dtype=np.float64)
+# Relative slack on the finite-difference joint velocity / acceleration ratios in the criteria
+JOINT_LIMIT_RATIO_TOL = 1e-3
 
 
 @dataclass(frozen=True)
@@ -379,6 +379,43 @@ def plan_tilt_compensation(
     )
 
 
+def joint_limit_ratios(
+    q: np.ndarray,
+    dt: float,
+    qd_max: Sequence[float] | np.ndarray,
+    qdd_max: Sequence[float] | np.ndarray,
+) -> Tuple[float, float]:
+    """Finite-difference `(max |qd| / qd_max, max |qdd| / qdd_max)` of a uniformly sampled joint path."""
+    q_arr = np.asarray(q, dtype=np.float64)
+    if q_arr.shape[0] < 3 or dt <= 0.0:
+        return 0.0, 0.0
+    qd = np.gradient(q_arr, dt, axis=0, edge_order=2)
+    qdd = np.gradient(qd, dt, axis=0, edge_order=2)
+    vel = float(np.max(np.abs(qd) / np.asarray(qd_max, dtype=np.float64)[None, :]))
+    acc = float(np.max(np.abs(qdd) / np.asarray(qdd_max, dtype=np.float64)[None, :]))
+    return vel, acc
+
+
+def feasible_time_scale(max_joint_vel_ratio: float, max_joint_acc_ratio: float) -> float:
+    """Smallest uniform time-scale factor `k >= 1` bringing both ratios to `<= 1`.
+
+    Stretching `t -> k t` divides joint velocities by `k` and accelerations by `k^2`.
+    """
+    return float(max(1.0, max_joint_vel_ratio, math.sqrt(max(0.0, max_joint_acc_ratio))))
+
+
+def time_scale_pose_trajectory(traj: PlatePoseTrajectory, k: float) -> PlatePoseTrajectory:
+    """Uniformly slow a pose trajectory by `k` (same samples, sample period `k * dt`)."""
+    if k < 1.0:
+        raise ValueError("time-scale factor must be >= 1")
+    return PlatePoseTrajectory(
+        t=traj.t * float(k),
+        pos=traj.pos,
+        rot=traj.rot,
+        q=traj.q,
+    )
+
+
 def solve_tilt_ik(
     arm: SerialChainSE3,
     plan: TiltPlan,
@@ -435,16 +472,9 @@ def solve_tilt_ik(
         max_p = max(max_p, float(res.pos_error_m))
         max_r = max(max_r, float(res.rot_error_rad))
 
-    dt = pose.dt
-    if n >= 3 and dt > 0.0:
-        qd = np.gradient(q_out, dt, axis=0, edge_order=2)
-        qdd = np.gradient(qd, dt, axis=0, edge_order=2)
-        vel_ratio = float(np.max(np.abs(qd) / np.asarray(arm.qd_max)[None, :]))
-        lim = np.asarray(arm.qdd_max if qdd_limit is None else qdd_limit, dtype=np.float64)
-        acc_ratio = float(np.max(np.abs(qdd) / lim[None, :]))
-    else:
-        vel_ratio = 0.0
-        acc_ratio = 0.0
+    vel_ratio, acc_ratio = joint_limit_ratios(
+        q_out, pose.dt, arm.qd_max, arm.qdd_max if qdd_limit is None else qdd_limit
+    )
 
     clear = batch_min_clearance_se3(q_out, arm, clearance_scene, attached_tip_length_m=attached_tip_length_m)
     min_clear = float(np.min(clear)) if clear.size else float("inf")
@@ -473,54 +503,12 @@ def build_stage_indexing_toppra(
     *,
     seed: int = 20261127,
 ) -> ToppraTrajectory:
-    """Rebuild the `run_factorial_slosh_benchmark` UR5e stage-indexing TOPP-RA move (same seed/limits)."""
-    rng = np.random.default_rng(seed)
-    q_start = arm.dls_ik(PoseSE3(xyz=(0.24, -0.045, 0.26), rpy=(0.0, 0.0, -0.16))).q
-    q_goal = arm.dls_ik(PoseSE3(xyz=(0.26, 0.045, 0.26), rpy=(0.0, 0.0, 0.16)), q_seed=q_start).q
-    raw_path = rrt_connect_se3(q_start, q_goal, rng, arm=arm, scene_3d=scene_3d, iters=250)
-    if raw_path is None:
-        raw_path = [q_start, q_goal]
-    smooth_path = shortcut_se3(raw_path, rng, arm=arm, scene_3d=scene_3d, tries=25)
-    return parameterize_toppra(
-        smooth_path,
-        qd_max=np.minimum(arm.qd_max, 3.1),
-        qdd_max=STAGE_INDEXING_QDD_MAX,
-        qddd_max=np.array([520.0, 520.0, 550.0, 720.0, 720.0, 780.0], dtype=np.float64),
-        dt_s=0.0025,
-        max_blend_radius=0.15,
-        edge_free_fn=lambda a, b: edge_free_se3(a, b, arm, scene_3d),
-    )
+    """Rebuild the `run_factorial_slosh_benchmark` UR5e stage-indexing TOPP-RA move (same seed/limits).
 
-
-def stage_indexing_clearance_scene(
-    scene_3d: BenchScene3D = DEFAULT_SCENE_3D,
-    *,
-    arm: SerialChainSE3 = DEFAULT_UR5E,
-    base_toppra: Optional[ToppraTrajectory] = None,
-) -> BenchScene3D:
-    """Clearance re-check scene for the stage-indexing move.
-
-    The published factorial move was planned with an IK solution that already penetrates the table
-    slab and one obstacle of `DEFAULT_SCENE_3D` (its RRT falls back to the straight start-goal
-    chord). Re-checking against those would report `0 mm` for every controller, so the tilt
-    re-check keeps self-collision plus every obstacle the nominal joint path clears.
+    Raises `RuntimeError` when no collision-free move exists in `scene_3d` (see
+    `plan_stage_indexing_move`).
     """
-    base = base_toppra if base_toppra is not None else build_stage_indexing_toppra(arm, scene_3d)
-    kept = []
-    for box in scene_3d.obstacles_3d:
-        single = BenchScene3D(obstacles_3d=(box,), include_table_slab=False, margin_m=scene_3d.margin_m)
-        if float(np.min(batch_min_clearance_se3(base.q, arm, single, check_self_collision=False))) > 0.0:
-            kept.append(box)
-    table_ok = False
-    if scene_3d.include_table_slab:
-        tbl = BenchScene3D(obstacles_3d=(), include_table_slab=True, margin_m=scene_3d.margin_m)
-        table_ok = float(np.min(batch_min_clearance_se3(base.q, arm, tbl, check_self_collision=False))) > 0.0
-    return BenchScene3D(
-        obstacles_3d=tuple(kept),
-        include_table_slab=table_ok,
-        table_z_m=scene_3d.table_z_m,
-        margin_m=scene_3d.margin_m,
-    )
+    return plan_stage_indexing_move(np.random.default_rng(seed), arm=arm, scene_3d=scene_3d).toppra
 
 
 # ---------------------------------------------------------------------------
@@ -539,6 +527,9 @@ class _ControllerMotion:
     rate_gain: float = 1.0
     max_joint_vel_ratio: float = float("nan")
     max_joint_acc_ratio: float = float("nan")
+    dt: float = 0.0
+    time_scale: float = 1.0
+    max_joint_acc_ratio_before_retiming: float = float("nan")
 
 
 def _motion_for_pose(
@@ -552,6 +543,8 @@ def _motion_for_pose(
     rate_gain: float = 1.0,
     max_joint_vel_ratio: float = float("nan"),
     max_joint_acc_ratio: float = float("nan"),
+    time_scale: float = 1.0,
+    max_joint_acc_ratio_before_retiming: float = float("nan"),
 ) -> _ControllerMotion:
     accs = {
         lw: well_accelerations_from_pose_trajectory(pose, LABWARE_SLOSH_SPECS[lw].corner_offsets_xyz)
@@ -567,6 +560,9 @@ def _motion_for_pose(
         rate_gain=rate_gain,
         max_joint_vel_ratio=max_joint_vel_ratio,
         max_joint_acc_ratio=max_joint_acc_ratio,
+        dt=pose.dt,
+        time_scale=time_scale,
+        max_joint_acc_ratio_before_retiming=max_joint_acc_ratio_before_retiming,
     )
 
 
@@ -579,16 +575,28 @@ def _tilt_motion(
     check_ik: bool,
     qdd_limit: Optional[np.ndarray] = None,
 ) -> _ControllerMotion:
+    """Tilt plan for `nominal`; with `check_ik`, slowed uniformly until the joint path meets its limits.
+
+    The tilted joint path is retimed `t -> k t` with `k = feasible_time_scale(...)`, which keeps the
+    joint and plate path and charges the extra duration to the cycle overhead.
+    """
     plan = plan_tilt_compensation(nominal, cfg)
-    vel_r = acc_r = float("nan")
+    pose = plan.pose
+    vel_r = acc_r = acc_r_raw = float("nan")
+    k = 1.0
     if check_ik:
         ik = solve_tilt_ik(arm, plan, clearance_scene=clearance_scene, qdd_limit=qdd_limit)
         clear, edges, ik_ok = ik.min_clearance_m, ik.edge_free, ik.success
-        vel_r, acc_r = ik.max_joint_vel_ratio, ik.max_joint_acc_ratio
+        acc_r_raw = ik.max_joint_acc_ratio
+        k = feasible_time_scale(ik.max_joint_vel_ratio, ik.max_joint_acc_ratio)
+        pose = time_scale_pose_trajectory(PlatePoseTrajectory(t=pose.t, pos=pose.pos, rot=pose.rot, q=ik.q), k)
+        vel_r, acc_r = joint_limit_ratios(
+            ik.q, pose.dt, arm.qd_max, arm.qdd_max if qdd_limit is None else qdd_limit
+        )
     else:
         clear, edges, ik_ok = float("nan"), True, True
     return _motion_for_pose(
-        plan.pose,
+        pose,
         labware_ids,
         min_clearance_m=clear,
         edge_free=edges,
@@ -597,6 +605,8 @@ def _tilt_motion(
         rate_gain=plan.rate_gain,
         max_joint_vel_ratio=vel_r,
         max_joint_acc_ratio=acc_r,
+        time_scale=k,
+        max_joint_acc_ratio_before_retiming=acc_r_raw,
     )
 
 
@@ -652,7 +662,14 @@ def _summarize(rows: List[Dict[str, Any]], base_duration_s: float) -> Dict[str, 
     out["min_clearance_mm"] = round(float(min(clears)), 3) if clears else None
     out["all_edges_free"] = bool(all(r["edge_free"] for r in rows))
     out["all_ik_ok"] = bool(all(r["ik_ok"] for r in rows))
-    for key in ("rate_gain", "max_joint_vel_ratio", "max_joint_acc_ratio", "max_tilt_deg"):
+    for key in (
+        "rate_gain",
+        "max_joint_vel_ratio",
+        "max_joint_acc_ratio",
+        "max_joint_acc_ratio_before_retiming",
+        "max_time_scale",
+        "max_tilt_deg",
+    ):
         vals = [r[key] for r in rows if r.get(key) is not None and np.isfinite(r[key])]
         if vals:
             agg = min if key == "rate_gain" else max
@@ -696,6 +713,11 @@ def run_tilt_vs_shaping_sweep(
 
     `surrogates` maps a name to `(nonlinear_wall_stiffening, cos_tilt_floor)`; the default runs the
     nominal surrogate `(0.18, 0.20)` and the perturbed surrogate `(0.36, 0.0)`.
+
+    Clearance is re-checked against `clearance_scene` (default: the full `scene_3d`, table slab
+    included). Every controller reports finite-difference joint velocity / acceleration ratios
+    against the stage-indexing TOPP-RA bounds; with `check_ik`, tilted joint paths that exceed them
+    are uniformly slowed (`feasible_time_scale`) before simulation.
     """
     unknown = [c for c in controllers if c not in SWEEP_CONTROLLERS]
     if unknown:
@@ -704,20 +726,26 @@ def run_tilt_vs_shaping_sweep(
         raise ValueError("seeds_per_side must be >= 1")
     surr = dict(surrogates) if surrogates is not None else {"nominal": (0.18, 0.20), "perturbed": (0.36, 0.0)}
     base = base_toppra if base_toppra is not None else build_stage_indexing_toppra(arm, scene_3d)
-    clear_scene = (
-        clearance_scene
-        if clearance_scene is not None
-        else stage_indexing_clearance_scene(scene_3d, arm=arm, base_toppra=base)
-    )
+    clear_scene = clearance_scene if clearance_scene is not None else scene_3d
     dt = float(base.t[1] - base.t[0])
+    qd_lim = np.asarray(arm.qd_max, dtype=np.float64)
     base_pose = plate_pose_trajectory_from_joints(arm, base.t, base.q)
     nominal_clear = float(np.min(batch_min_clearance_se3(base.q, arm, clear_scene)))
     nominal_clear_full_scene = float(np.min(batch_min_clearance_se3(base.q, arm, scene_3d)))
+    base_vel_r, base_acc_r = joint_limit_ratios(base.q, dt, qd_lim, STAGE_INDEXING_QDD_MAX)
 
     cache: Dict[str, _ControllerMotion] = {}
     if "toppra_unshaped" in controllers:
         cache["toppra_unshaped"] = _motion_for_pose(
-            base_pose, labware_ids, min_clearance_m=nominal_clear, edge_free=True, ik_ok=True, max_tilt_deg=0.0
+            base_pose,
+            labware_ids,
+            min_clearance_m=nominal_clear,
+            edge_free=True,
+            ik_ok=True,
+            max_tilt_deg=0.0,
+            max_joint_vel_ratio=base_vel_r,
+            max_joint_acc_ratio=base_acc_r,
+            max_joint_acc_ratio_before_retiming=base_acc_r,
         )
     if "tilt_only" in controllers:
         cache["tilt_only"] = _tilt_motion(
@@ -763,6 +791,9 @@ def run_tilt_vs_shaping_sweep(
                             pose = plate_pose_trajectory_from_joints(arm, shaped.t, shaped.q)
                             if c == "toppra_ZVD":
                                 # Path-space shaping keeps the geometric path q(s): same clearance as nominal
+                                zvd_vel_r, zvd_acc_r = joint_limit_ratios(
+                                    shaped.q, pose.dt, qd_lim, STAGE_INDEXING_QDD_MAX
+                                )
                                 motions[c] = _motion_for_pose(
                                     pose,
                                     (lw_id,),
@@ -770,6 +801,9 @@ def run_tilt_vs_shaping_sweep(
                                     edge_free=True,
                                     ik_ok=True,
                                     max_tilt_deg=0.0,
+                                    max_joint_vel_ratio=zvd_vel_r,
+                                    max_joint_acc_ratio=zvd_acc_r,
+                                    max_joint_acc_ratio_before_retiming=zvd_acc_r,
                                 )
                             else:
                                 motions[c] = _tilt_motion(
@@ -782,7 +816,7 @@ def run_tilt_vs_shaping_sweep(
                                 mo = motions[c]
                                 eta_c, eta_k, ring_mm, spilled = _simulate_motion(
                                     mo.well_accels[lw_id],
-                                    dt,
+                                    mo.dt,
                                     lw_id=lw_id,
                                     liq_id=liq_id,
                                     h_true=h_true,
@@ -813,6 +847,10 @@ def run_tilt_vs_shaping_sweep(
                                         "rate_gain": float(mo.rate_gain),
                                         "max_joint_vel_ratio": float(mo.max_joint_vel_ratio),
                                         "max_joint_acc_ratio": float(mo.max_joint_acc_ratio),
+                                        "max_joint_acc_ratio_before_retiming": float(
+                                            mo.max_joint_acc_ratio_before_retiming
+                                        ),
+                                        "max_time_scale": float(mo.time_scale),
                                     }
                                 )
 
@@ -841,16 +879,19 @@ def run_tilt_vs_shaping_sweep(
         },
         "surrogates": {k: {"nonlinear_wall_stiffening": v[0], "cos_tilt_floor": v[1]} for k, v in surr.items()},
         "clearance": {
-            "scene": (
-                "self-collision + obstacles the nominal stage-indexing move does not already penetrate"
-                if clearance_scene is None
-                else "caller-provided"
-            ),
+            "scene": "full scene_3d + self-collision" if clearance_scene is None else "caller-provided",
             "n_obstacles_checked": int(len(clear_scene.obstacles_3d)),
             "table_slab_checked": bool(clear_scene.include_table_slab),
             "planner_margin_mm": round(1000.0 * clear_scene.margin_m, 3),
             "nominal_path_min_clearance_mm": round(1000.0 * nominal_clear, 3),
             "nominal_path_min_clearance_full_scene_mm": round(1000.0 * nominal_clear_full_scene, 3),
+        },
+        "joint_limits": {
+            "qdd_max_rad_s2": STAGE_INDEXING_QDD_MAX.tolist(),
+            "qd_max_rad_s": qd_lim.tolist(),
+            "ratio_tolerance": JOINT_LIMIT_RATIO_TOL,
+            "retiming": "tilted joint paths above the limits are slowed uniformly by "
+            "max(1, vel_ratio, sqrt(acc_ratio)); the extra time counts as cycle overhead",
         },
         "summary_by_surrogate": summary,
         "criteria": evaluate_tilt_criteria(summary, planner_margin_mm=1000.0 * clear_scene.margin_m),
@@ -865,6 +906,12 @@ def run_tilt_vs_shaping_sweep(
     return out
 
 
+def _within_joint_limits(row: Mapping[str, Any], key: str, tol: float) -> bool:
+    """`row[key] <= 1 + tol`; a missing or non-finite ratio (joint path not checked) fails."""
+    v = row.get(key)
+    return v is not None and bool(np.isfinite(v)) and float(v) <= 1.0 + tol
+
+
 def evaluate_tilt_criteria(
     summary_by_surrogate: Mapping[str, Mapping[str, Mapping[str, Any]]],
     *,
@@ -872,8 +919,14 @@ def evaluate_tilt_criteria(
     corner_limit: float = 0.70,
     kill_corner_pct: float = 10.0,
     overhead_gain_points: float = 10.0,
+    joint_limit_tol: float = JOINT_LIMIT_RATIO_TOL,
 ) -> Dict[str, Any]:
-    """Evaluate the proposal's success / kill criteria for `tilt_ZV` against `toppra_ZVD`."""
+    """Evaluate the proposal's success / kill criteria for `tilt_ZV` against `toppra_ZVD`.
+
+    `tilt_ZV` only succeeds on a feasible timing: its `max_joint_acc_ratio` and
+    `max_joint_vel_ratio` must be `<= 1 + joint_limit_tol`. A feasible `tilt_ZV` whose cycle
+    overhead is not below ZVD's without a lower spill rate is a kill.
+    """
     per: Dict[str, Any] = {}
     for s_name, summ in summary_by_surrogate.items():
         if "tilt_ZV" not in summ or "toppra_ZVD" not in summ:
@@ -885,14 +938,32 @@ def evaluate_tilt_criteria(
         overhead_ok = tz["mean_cycle_overhead_pct"] <= zvd["mean_cycle_overhead_pct"] - overhead_gain_points
         corner_ok = tz["max_corner_eta_over_h_free"] < corner_limit
         clear_ok = tz["min_clearance_mm"] is None or tz["min_clearance_mm"] >= planner_margin_mm
+        acc_ok = _within_joint_limits(tz, "max_joint_acc_ratio", joint_limit_tol)
+        vel_ok = _within_joint_limits(tz, "max_joint_vel_ratio", joint_limit_tol)
+        all_ctrl_ok = all(
+            _within_joint_limits(v, "max_joint_acc_ratio", joint_limit_tol)
+            and _within_joint_limits(v, "max_joint_vel_ratio", joint_limit_tol)
+            for v in summ.values()
+        )
         per[s_name] = {
             "tilt_ZV_spill_le_ZVD": bool(spill_ok),
             "wilson_intervals_separated": bool(ci_sep),
             "overhead_at_least_10_points_lower": bool(overhead_ok),
             "corner_peak_below_0p70": bool(corner_ok),
             "clearance_above_planner_margin": bool(clear_ok),
-            "success": bool(spill_ok and (ci_sep or overhead_ok) and corner_ok and clear_ok),
+            "joint_acc_within_limits": bool(acc_ok),
+            "joint_vel_within_limits": bool(vel_ok),
+            "all_controllers_within_joint_limits": bool(all_ctrl_ok),
+            "tilt_ZV_max_joint_acc_ratio": tz.get("max_joint_acc_ratio"),
+            "tilt_ZV_max_joint_vel_ratio": tz.get("max_joint_vel_ratio"),
+            "success": bool(spill_ok and (ci_sep or overhead_ok) and corner_ok and clear_ok and acc_ok and vel_ok),
             "corner384_over_0p70_pct": tz.get("corner384_over_0p70_pct"),
+            "overhead_not_below_ZVD_without_lower_spill": bool(
+                acc_ok
+                and vel_ok
+                and tz["mean_cycle_overhead_pct"] >= zvd["mean_cycle_overhead_pct"]
+                and tz["spill_rate_pct"] >= zvd["spill_rate_pct"]
+            ),
         }
     success_all = bool(per) and all(v["success"] for v in per.values())
     kill_reasons: List[str] = []
@@ -903,6 +974,10 @@ def evaluate_tilt_criteria(
         pct = v.get("corner384_over_0p70_pct")
         if pct is not None and pct > kill_corner_pct:
             kill_reasons.append(f"{s_name}: 384-well corner eta/h_free > 0.70 in {pct}% of trials")
+        if v["overhead_not_below_ZVD_without_lower_spill"]:
+            kill_reasons.append(
+                f"{s_name}: feasible tilt_ZV cycle overhead is not below toppra_ZVD and its spill rate is not lower"
+            )
     return {"per_surrogate": per, "success": success_all, "kill": bool(kill_reasons), "kill_reasons": kill_reasons}
 
 
@@ -913,11 +988,14 @@ __all__ = [
     "TiltIKResult",
     "TiltLawConfig",
     "TiltPlan",
+    "JOINT_LIMIT_RATIO_TOL",
     "STAGE_INDEXING_QDD_MAX",
     "build_stage_indexing_toppra",
     "cap_tilt",
     "evaluate_tilt_criteria",
+    "feasible_time_scale",
     "gaussian_smooth_zero_phase",
+    "joint_limit_ratios",
     "plan_tilt_compensation",
     "plate_pose_trajectory_from_joints",
     "plate_world_kinematics",
@@ -925,7 +1003,7 @@ __all__ = [
     "rotation_from_tilt_xy",
     "run_tilt_vs_shaping_sweep",
     "solve_tilt_ik",
-    "stage_indexing_clearance_scene",
     "tilt_target_from_specific_force",
+    "time_scale_pose_trajectory",
     "well_accelerations_from_pose_trajectory",
 ]

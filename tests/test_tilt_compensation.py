@@ -102,8 +102,10 @@ def test_sweep_smoke_and_criteria():
 
 def test_criteria_logic():
     def row(spill, ci, over, corner, clear=20.0, c384=0.0):
+        # Joint ratios default to feasible values; issue #46 makes a missing ratio fail the criteria.
         return {"spill_rate_pct": spill, "spill_rate_wilson95_pct": ci, "mean_cycle_overhead_pct": over,
-                "max_corner_eta_over_h_free": corner, "min_clearance_mm": clear, "corner384_over_0p70_pct": c384}
+                "max_corner_eta_over_h_free": corner, "min_clearance_mm": clear, "corner384_over_0p70_pct": c384,
+                "max_joint_acc_ratio": 0.9, "max_joint_vel_ratio": 0.8}
     good = {"tilt_ZV": row(2.0, [1.0, 3.0], 5.0, 0.5), "toppra_ZVD": row(8.0, [6.0, 10.0], 20.17, 0.6)}
     out = evaluate_tilt_criteria({"nominal": good, "perturbed": good}, planner_margin_mm=5.0)
     assert out["success"] and not out["kill"]

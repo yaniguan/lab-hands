@@ -77,7 +77,7 @@
 |---|---|---|
 | **6-DoF UR5e / 7-DoF Panda Planning** | Cluttered 3D pick-and-place success | `100.0%` (`< 2.2 um` IK error, `>= 5.0 mm` continuous 3D clearance) |
 | **Informed RRT\* + TOPP-RA (Panda)** | Joint path cost / mean cycle time | `2.235 -> 1.708 rad` (`-23.6%`) / `0.873 s` |
-| **6-DoF Slosh (`+-25%` Mismatch, `n=48`)** | Spill rate (`toppra_unshaped` -> `ZV` -> `EI`) | `16.67%` -> `12.50%` -> **`8.33%`** (`0.264 -> 0.026 mm` ringdown) |
+| **6-DoF Slosh (`+-25%` Mismatch, `n=48`)** | Spill rate (`toppra_unshaped` -> `ZV` -> `EI`), collision-free move | `12.50%` -> `0.00%` -> **`0.00%`** (Wilson intervals overlap; `0.171 -> 0.016 mm` ringdown) |
 | **3D Tactile Insertion (`500` trials, `0.70 mm` chamfer)** | `open_loop` / `passive_rcc` / `local_shear` / **`active_spiral_bayesian`** | `1.2%` / `4.0%` / `19.0%` / **`99.0%`** (`0.045 mm` mean error, `0.602 N` force) |
 | **LeRobot & Opentrons Interfaces** | Real `pipette-mujoco`, `LeRobot v3`, `FineBio` & `opentrons.simulate` 8.8.2 | `(100, 7)` `float32` state/action & `(T, 3)` `float64` `mm` deck path verified |
 

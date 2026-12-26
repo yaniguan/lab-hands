@@ -201,6 +201,7 @@ def main() -> int:
         "slosh_factorial_6dof": {
             "benchmark": slosh_full["benchmark"],
             "base_toppra_duration_s": slosh_full["base_toppra_duration_s"],
+            "clearance": slosh_full["clearance"],
             "fill_fractions": slosh_full["fill_fractions"],
             "labware": slosh_full["labware"],
             "liquids": [x["liquid_id"] for x in slosh_full["liquids"]],

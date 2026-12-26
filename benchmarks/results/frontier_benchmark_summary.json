@@ -105,8 +105,16 @@
   },
   "schema": "lab-hands/frontier-benchmarks/v1",
   "slosh_factorial_6dof": {
-    "base_toppra_duration_s": 0.4112,
+    "base_toppra_duration_s": 0.456,
     "benchmark": "6dof_ur5e_nonlinear_bessel_input_shaping_factorial",
+    "clearance": {
+      "min_clearance_full_scene_mm": 52.199,
+      "planner": "rrt_connect_se3 + shortcut_se3",
+      "planner_fallback": false,
+      "planner_margin_mm": 5.0,
+      "raw_path_waypoints": 2,
+      "table_slab_checked": true
+    },
     "fill_fractions": [
       0.25,
       0.5,
@@ -125,210 +133,210 @@
     "summary_by_regime": {
       "mismatch_minus25pct": {
         "min_jerk_unshaped": {
-          "max_eta_over_h_free": 1.1734,
+          "max_eta_over_h_free": 0.874,
           "mean_cycle_overhead_pct": 0.0,
-          "mean_duration_s": 0.4112,
-          "mean_eta_over_h_free": 0.4138,
-          "mean_residual_ringdown_mm": 0.2642,
+          "mean_duration_s": 0.456,
+          "mean_eta_over_h_free": 0.316,
+          "mean_residual_ringdown_mm": 0.2502,
           "n_conditions": 24,
-          "spill_rate_pct": 12.5,
-          "spills": 3
+          "spill_rate_pct": 0.0,
+          "spills": 0
         },
         "toppra_EI": {
-          "max_eta_over_h_free": 1.014,
-          "mean_cycle_overhead_pct": 23.76,
-          "mean_duration_s": 0.5089,
-          "mean_eta_over_h_free": 0.3885,
-          "mean_residual_ringdown_mm": 0.0342,
+          "max_eta_over_h_free": 0.8418,
+          "mean_cycle_overhead_pct": 21.38,
+          "mean_duration_s": 0.5535,
+          "mean_eta_over_h_free": 0.3125,
+          "mean_residual_ringdown_mm": 0.0107,
           "n_conditions": 24,
-          "spill_rate_pct": 4.17,
-          "spills": 1
+          "spill_rate_pct": 0.0,
+          "spills": 0
         },
         "toppra_ZV": {
-          "max_eta_over_h_free": 1.2167,
-          "mean_cycle_overhead_pct": 12.41,
-          "mean_duration_s": 0.4623,
-          "mean_eta_over_h_free": 0.4439,
-          "mean_residual_ringdown_mm": 0.0667,
+          "max_eta_over_h_free": 0.9553,
+          "mean_cycle_overhead_pct": 11.19,
+          "mean_duration_s": 0.5071,
+          "mean_eta_over_h_free": 0.3445,
+          "mean_residual_ringdown_mm": 0.0434,
+          "n_conditions": 24,
+          "spill_rate_pct": 0.0,
+          "spills": 0
+        },
+        "toppra_ZVD": {
+          "max_eta_over_h_free": 0.8599,
+          "mean_cycle_overhead_pct": 21.49,
+          "mean_duration_s": 0.554,
+          "mean_eta_over_h_free": 0.3173,
+          "mean_residual_ringdown_mm": 0.0161,
+          "n_conditions": 24,
+          "spill_rate_pct": 0.0,
+          "spills": 0
+        },
+        "toppra_unshaped": {
+          "max_eta_over_h_free": 1.4801,
+          "mean_cycle_overhead_pct": 0.0,
+          "mean_duration_s": 0.456,
+          "mean_eta_over_h_free": 0.4903,
+          "mean_residual_ringdown_mm": 0.1712,
           "n_conditions": 24,
           "spill_rate_pct": 12.5,
           "spills": 3
-        },
-        "toppra_ZVD": {
-          "max_eta_over_h_free": 1.0182,
-          "mean_cycle_overhead_pct": 23.82,
-          "mean_duration_s": 0.5092,
-          "mean_eta_over_h_free": 0.3912,
-          "mean_residual_ringdown_mm": 0.0402,
-          "n_conditions": 24,
-          "spill_rate_pct": 4.17,
-          "spills": 1
-        },
-        "toppra_unshaped": {
-          "max_eta_over_h_free": 1.7615,
-          "mean_cycle_overhead_pct": 0.0,
-          "mean_duration_s": 0.4112,
-          "mean_eta_over_h_free": 0.6236,
-          "mean_residual_ringdown_mm": 0.1615,
-          "n_conditions": 24,
-          "spill_rate_pct": 16.67,
-          "spills": 4
         }
       },
       "mismatch_plus25pct": {
         "min_jerk_unshaped": {
-          "max_eta_over_h_free": 1.1734,
+          "max_eta_over_h_free": 0.874,
           "mean_cycle_overhead_pct": 0.0,
-          "mean_duration_s": 0.4112,
-          "mean_eta_over_h_free": 0.4138,
-          "mean_residual_ringdown_mm": 0.2642,
+          "mean_duration_s": 0.456,
+          "mean_eta_over_h_free": 0.316,
+          "mean_residual_ringdown_mm": 0.2502,
           "n_conditions": 24,
-          "spill_rate_pct": 12.5,
-          "spills": 3
+          "spill_rate_pct": 0.0,
+          "spills": 0
         },
         "toppra_EI": {
-          "max_eta_over_h_free": 1.1008,
-          "mean_cycle_overhead_pct": 16.39,
-          "mean_duration_s": 0.4786,
-          "mean_eta_over_h_free": 0.4107,
-          "mean_residual_ringdown_mm": 0.0177,
+          "max_eta_over_h_free": 0.8627,
+          "mean_cycle_overhead_pct": 14.79,
+          "mean_duration_s": 0.5235,
+          "mean_eta_over_h_free": 0.3182,
+          "mean_residual_ringdown_mm": 0.0204,
           "n_conditions": 24,
-          "spill_rate_pct": 12.5,
-          "spills": 3
+          "spill_rate_pct": 0.0,
+          "spills": 0
         },
         "toppra_ZV": {
-          "max_eta_over_h_free": 1.2586,
-          "mean_cycle_overhead_pct": 8.82,
-          "mean_duration_s": 0.4475,
-          "mean_eta_over_h_free": 0.4591,
-          "mean_residual_ringdown_mm": 0.0419,
+          "max_eta_over_h_free": 0.9882,
+          "mean_cycle_overhead_pct": 7.95,
+          "mean_duration_s": 0.4923,
+          "mean_eta_over_h_free": 0.3534,
+          "mean_residual_ringdown_mm": 0.0469,
           "n_conditions": 24,
-          "spill_rate_pct": 12.5,
-          "spills": 3
+          "spill_rate_pct": 0.0,
+          "spills": 0
         },
         "toppra_ZVD": {
-          "max_eta_over_h_free": 1.121,
-          "mean_cycle_overhead_pct": 16.52,
-          "mean_duration_s": 0.4791,
-          "mean_eta_over_h_free": 0.4175,
-          "mean_residual_ringdown_mm": 0.0206,
+          "max_eta_over_h_free": 0.8852,
+          "mean_cycle_overhead_pct": 14.9,
+          "mean_duration_s": 0.524,
+          "mean_eta_over_h_free": 0.3242,
+          "mean_residual_ringdown_mm": 0.0239,
+          "n_conditions": 24,
+          "spill_rate_pct": 0.0,
+          "spills": 0
+        },
+        "toppra_unshaped": {
+          "max_eta_over_h_free": 1.4801,
+          "mean_cycle_overhead_pct": 0.0,
+          "mean_duration_s": 0.456,
+          "mean_eta_over_h_free": 0.4903,
+          "mean_residual_ringdown_mm": 0.1712,
           "n_conditions": 24,
           "spill_rate_pct": 12.5,
           "spills": 3
-        },
-        "toppra_unshaped": {
-          "max_eta_over_h_free": 1.7615,
-          "mean_cycle_overhead_pct": 0.0,
-          "mean_duration_s": 0.4112,
-          "mean_eta_over_h_free": 0.6236,
-          "mean_residual_ringdown_mm": 0.1615,
-          "n_conditions": 24,
-          "spill_rate_pct": 16.67,
-          "spills": 4
         }
       },
       "mismatch_pooled_pm25pct": {
         "min_jerk_unshaped": {
-          "max_eta_over_h_free": 1.1734,
+          "max_eta_over_h_free": 0.874,
           "mean_cycle_overhead_pct": 0.0,
-          "mean_duration_s": 0.4112,
-          "mean_eta_over_h_free": 0.4138,
-          "mean_residual_ringdown_mm": 0.2642,
+          "mean_duration_s": 0.456,
+          "mean_eta_over_h_free": 0.316,
+          "mean_residual_ringdown_mm": 0.2502,
           "n_conditions": 48,
-          "spill_rate_pct": 12.5,
-          "spills": 6
+          "spill_rate_pct": 0.0,
+          "spills": 0
         },
         "toppra_EI": {
-          "max_eta_over_h_free": 1.1008,
-          "mean_cycle_overhead_pct": 20.08,
-          "mean_duration_s": 0.4938,
-          "mean_eta_over_h_free": 0.3996,
-          "mean_residual_ringdown_mm": 0.026,
+          "max_eta_over_h_free": 0.8627,
+          "mean_cycle_overhead_pct": 18.08,
+          "mean_duration_s": 0.5385,
+          "mean_eta_over_h_free": 0.3153,
+          "mean_residual_ringdown_mm": 0.0155,
           "n_conditions": 48,
-          "spill_rate_pct": 8.33,
-          "spills": 4
+          "spill_rate_pct": 0.0,
+          "spills": 0
         },
         "toppra_ZV": {
-          "max_eta_over_h_free": 1.2586,
-          "mean_cycle_overhead_pct": 10.61,
-          "mean_duration_s": 0.4549,
-          "mean_eta_over_h_free": 0.4515,
-          "mean_residual_ringdown_mm": 0.0543,
+          "max_eta_over_h_free": 0.9882,
+          "mean_cycle_overhead_pct": 9.57,
+          "mean_duration_s": 0.4997,
+          "mean_eta_over_h_free": 0.3489,
+          "mean_residual_ringdown_mm": 0.0452,
+          "n_conditions": 48,
+          "spill_rate_pct": 0.0,
+          "spills": 0
+        },
+        "toppra_ZVD": {
+          "max_eta_over_h_free": 0.8852,
+          "mean_cycle_overhead_pct": 18.19,
+          "mean_duration_s": 0.539,
+          "mean_eta_over_h_free": 0.3207,
+          "mean_residual_ringdown_mm": 0.02,
+          "n_conditions": 48,
+          "spill_rate_pct": 0.0,
+          "spills": 0
+        },
+        "toppra_unshaped": {
+          "max_eta_over_h_free": 1.4801,
+          "mean_cycle_overhead_pct": 0.0,
+          "mean_duration_s": 0.456,
+          "mean_eta_over_h_free": 0.4903,
+          "mean_residual_ringdown_mm": 0.1712,
           "n_conditions": 48,
           "spill_rate_pct": 12.5,
           "spills": 6
-        },
-        "toppra_ZVD": {
-          "max_eta_over_h_free": 1.121,
-          "mean_cycle_overhead_pct": 20.17,
-          "mean_duration_s": 0.4942,
-          "mean_eta_over_h_free": 0.4043,
-          "mean_residual_ringdown_mm": 0.0304,
-          "n_conditions": 48,
-          "spill_rate_pct": 8.33,
-          "spills": 4
-        },
-        "toppra_unshaped": {
-          "max_eta_over_h_free": 1.7615,
-          "mean_cycle_overhead_pct": 0.0,
-          "mean_duration_s": 0.4112,
-          "mean_eta_over_h_free": 0.6236,
-          "mean_residual_ringdown_mm": 0.1615,
-          "n_conditions": 48,
-          "spill_rate_pct": 16.67,
-          "spills": 8
         }
       },
       "nominal": {
         "min_jerk_unshaped": {
-          "max_eta_over_h_free": 1.1734,
+          "max_eta_over_h_free": 0.874,
           "mean_cycle_overhead_pct": 0.0,
-          "mean_duration_s": 0.4112,
-          "mean_eta_over_h_free": 0.4138,
-          "mean_residual_ringdown_mm": 0.2642,
+          "mean_duration_s": 0.456,
+          "mean_eta_over_h_free": 0.316,
+          "mean_residual_ringdown_mm": 0.2502,
           "n_conditions": 24,
-          "spill_rate_pct": 12.5,
-          "spills": 3
+          "spill_rate_pct": 0.0,
+          "spills": 0
         },
         "toppra_EI": {
-          "max_eta_over_h_free": 1.0763,
-          "mean_cycle_overhead_pct": 19.66,
-          "mean_duration_s": 0.4921,
-          "mean_eta_over_h_free": 0.4028,
-          "mean_residual_ringdown_mm": 0.0158,
+          "max_eta_over_h_free": 0.8344,
+          "mean_cycle_overhead_pct": 17.73,
+          "mean_duration_s": 0.5369,
+          "mean_eta_over_h_free": 0.3109,
+          "mean_residual_ringdown_mm": 0.0132,
           "n_conditions": 24,
-          "spill_rate_pct": 4.17,
-          "spills": 1
+          "spill_rate_pct": 0.0,
+          "spills": 0
         },
         "toppra_ZV": {
-          "max_eta_over_h_free": 1.1207,
-          "mean_cycle_overhead_pct": 10.24,
-          "mean_duration_s": 0.4533,
-          "mean_eta_over_h_free": 0.4154,
-          "mean_residual_ringdown_mm": 0.0228,
+          "max_eta_over_h_free": 0.8698,
+          "mean_cycle_overhead_pct": 9.23,
+          "mean_duration_s": 0.4981,
+          "mean_eta_over_h_free": 0.3207,
+          "mean_residual_ringdown_mm": 0.0249,
+          "n_conditions": 24,
+          "spill_rate_pct": 0.0,
+          "spills": 0
+        },
+        "toppra_ZVD": {
+          "max_eta_over_h_free": 0.8514,
+          "mean_cycle_overhead_pct": 17.76,
+          "mean_duration_s": 0.537,
+          "mean_eta_over_h_free": 0.315,
+          "mean_residual_ringdown_mm": 0.0151,
+          "n_conditions": 24,
+          "spill_rate_pct": 0.0,
+          "spills": 0
+        },
+        "toppra_unshaped": {
+          "max_eta_over_h_free": 1.4801,
+          "mean_cycle_overhead_pct": 0.0,
+          "mean_duration_s": 0.456,
+          "mean_eta_over_h_free": 0.4903,
+          "mean_residual_ringdown_mm": 0.1712,
           "n_conditions": 24,
           "spill_rate_pct": 12.5,
           "spills": 3
-        },
-        "toppra_ZVD": {
-          "max_eta_over_h_free": 1.0633,
-          "mean_cycle_overhead_pct": 19.69,
-          "mean_duration_s": 0.4922,
-          "mean_eta_over_h_free": 0.4009,
-          "mean_residual_ringdown_mm": 0.0166,
-          "n_conditions": 24,
-          "spill_rate_pct": 4.17,
-          "spills": 1
-        },
-        "toppra_unshaped": {
-          "max_eta_over_h_free": 1.7615,
-          "mean_cycle_overhead_pct": 0.0,
-          "mean_duration_s": 0.4112,
-          "mean_eta_over_h_free": 0.6236,
-          "mean_residual_ringdown_mm": 0.1615,
-          "n_conditions": 24,
-          "spill_rate_pct": 16.67,
-          "spills": 4
         }
       }
     }

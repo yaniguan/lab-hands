@@ -13,9 +13,15 @@ module provides the observation layer used by `observation_mode="wrench"`:
    `free | flat_rim | chamfer | bore | jammed`.
 3. **`calibrate_contact_classifier`**: sets the classifier thresholds at the midpoint of the widest
    noise-free class gap (max-margin), using features logged from noise-free oracle rollouts.
-4. **`benchmark_wrench_observation`**: fixed-seed grid comparing `oracle` vs `wrench` observation
-   across force-noise levels, a bias-drift variant, and an out-of-range offset band, with Wilson 95%
-   intervals on success and false-capture rate.
+4. **`SequentialCaptureTest`**: sequential capture gate used by `observation_mode="sequential"`.
+   Instead of latching capture on the first sample labelled `chamfer`/`bore`, it accumulates the
+   log-likelihood ratio of "tip over the opening" vs "tip on the flat rim" from `F_z` and the
+   commanded depth below the rim (one-sided CUSUM, SPRT boundary `ln((1 - beta) / alpha)`), and
+   un-latches when a second CUSUM over `F_z`, `|F_xy|` and depth detects the rim again before the
+   tip passes the chamfer throat.
+5. **`benchmark_wrench_observation`**: fixed-seed grid comparing `oracle`, `wrench` and
+   `sequential` observation across force-noise levels, a bias-drift variant, and an out-of-range
+   offset band, with Wilson 95% intervals on success and false-capture rate.
 
 False capture is counted when the controller first declares the hole captured while the true tip
 axis is radially outside the chamfer capture radius (i.e. it is still over the flat rim).
@@ -32,7 +38,7 @@ import numpy as np
 from .stats import wilson_interval_pct
 
 EstimatedContactState = Literal["free", "flat_rim", "chamfer", "bore", "jammed"]
-ObservationMode = Literal["oracle", "wrench"]
+ObservationMode = Literal["oracle", "wrench", "sequential"]
 
 
 @dataclass(frozen=True)
@@ -178,6 +184,134 @@ class AnalyticContactClassifier:
         return "chamfer"
 
 
+@dataclass(frozen=True)
+class SequentialCaptureTest:
+    """Sequential (CUSUM / SPRT) capture gate on the measured wrench and commanded depth.
+
+    With `d = z_rim - z_cmd > 0` (commanded below the rim) and per-step force noise `sigma`:
+
+    - Rim hypothesis: the rim pushes back with `F_z ~ N(k_rim * d, sigma^2)` and carries no shear.
+    - Opening hypothesis: the tip has dropped past the rim plane, `F_z ~ N(0, sigma^2)`.
+    - Chamfer-edge hypothesis (used for un-latching): `F_z ~ N(gamma * k_rim * d, sigma^2)` with
+      `|F_xy| ~ N(rho * gamma * k_rim * d, sigma^2)`, where `gamma` bounds the chamfer `F_z` relative
+      to the rim reaction at equal depth and `rho` is the minimum chamfer shear ratio.
+
+    Capture latches when `S_open = max(0, S_open + llr_open)` crosses `boundary`; while
+    `0 < S_open < boundary` the controller holds position and re-samples (at most
+    `max_dwell_steps` in a row). After capture `S_rim = max(0, S_rim + llr_rim)` runs on every
+    sample above the throat, and crossing `boundary` un-latches capture.
+    """
+
+    rim_stiffness_n_m: float = 2400.0
+    chamfer_fz_fraction: float = 0.65
+    chamfer_shear_ratio: float = 0.38
+    noise_sigma_n: float = 0.0
+    min_sigma_n: float = 0.001
+    alpha: float = 1e-3
+    beta: float = 1e-2
+    max_dwell_steps: int = 4
+
+    def __post_init__(self) -> None:
+        if self.rim_stiffness_n_m <= 0.0:
+            raise ValueError("rim_stiffness_n_m must be > 0")
+        if not (0.0 < self.chamfer_fz_fraction < 1.0):
+            raise ValueError("chamfer_fz_fraction must be in (0, 1)")
+        if not (0.0 < self.alpha < 1.0 and 0.0 < self.beta < 1.0):
+            raise ValueError("alpha and beta must be in (0, 1)")
+        if self.min_sigma_n <= 0.0:
+            raise ValueError("min_sigma_n must be > 0")
+        if self.max_dwell_steps < 0:
+            raise ValueError("max_dwell_steps must be >= 0")
+
+    @classmethod
+    def from_calibration(cls, calibration: Dict[str, Any], **overrides: Any) -> "SequentialCaptureTest":
+        """Build from `calibrate_contact_classifier(...).calibration` (rim stiffness, chamfer ratios)."""
+        kw: Dict[str, Any] = {}
+        if calibration.get("rim_stiffness_n_m"):
+            kw["rim_stiffness_n_m"] = float(calibration["rim_stiffness_n_m"])
+        if calibration.get("max_chamfer_fz_fraction") is not None:
+            # Margin above the largest noise-free chamfer reaction, kept below the rim reaction
+            kw["chamfer_fz_fraction"] = float(min(0.9, calibration["max_chamfer_fz_fraction"] + 0.1))
+        if calibration.get("min_chamfer_shear_ratio") is not None:
+            kw["chamfer_shear_ratio"] = float(calibration["min_chamfer_shear_ratio"])
+        kw.update(overrides)
+        return cls(**kw)
+
+    def for_sensor(self, spec: WrenchSensorSpec) -> "SequentialCaptureTest":
+        """Copy with `noise_sigma_n` set to the sensor's per-step effective force noise."""
+        return replace(self, noise_sigma_n=float(spec.effective_force_noise_n))
+
+    @property
+    def sigma_n(self) -> float:
+        return max(self.noise_sigma_n, self.min_sigma_n)
+
+    @property
+    def boundary(self) -> float:
+        return math.log((1.0 - self.beta) / self.alpha)
+
+    def llr_open(self, force_xyz_n: Sequence[float] | np.ndarray, below_rim_m: float) -> float:
+        """Log-likelihood ratio `ln p(F | opening) - ln p(F | rim)` for one sample (0 when `d <= 0`)."""
+        f_rim = self.rim_stiffness_n_m * max(0.0, float(below_rim_m))
+        if f_rim <= 0.0:
+            return 0.0
+        fz = float(np.asarray(force_xyz_n, dtype=np.float64)[2])
+        return f_rim * (0.5 * f_rim - fz) / (self.sigma_n**2)
+
+    def llr_rim(self, force_xyz_n: Sequence[float] | np.ndarray, below_rim_m: float) -> float:
+        """Log-likelihood ratio `ln p(F | rim) - ln p(F | chamfer edge)` for one sample (0 when `d <= 0`)."""
+        f_rim = self.rim_stiffness_n_m * max(0.0, float(below_rim_m))
+        if f_rim <= 0.0:
+            return 0.0
+        f = np.asarray(force_xyz_n, dtype=np.float64)
+        fz = float(f[2])
+        shear = float(np.linalg.norm(f[:2]))
+        g = self.chamfer_fz_fraction
+        var = self.sigma_n**2
+        llr_z = (1.0 - g) * f_rim * (fz - 0.5 * (1.0 + g) * f_rim) / var
+        m_shear = self.chamfer_shear_ratio * g * f_rim
+        llr_xy = m_shear * (0.5 * m_shear - shear) / var
+        return llr_z + llr_xy
+
+
+class SequentialCaptureState:
+    """Per-trial CUSUM statistics of a `SequentialCaptureTest`."""
+
+    def __init__(self, test: SequentialCaptureTest) -> None:
+        self.test = test
+        self.s_open = 0.0
+        self.s_rim = 0.0
+        self.dwell_steps = 0
+        self.unlatch_count = 0
+
+    def update_open(self, force_xyz_n: Sequence[float] | np.ndarray, below_rim_m: float) -> bool:
+        """Accumulate opening-vs-rim evidence; True when capture should latch."""
+        self.s_open = max(0.0, self.s_open + self.test.llr_open(force_xyz_n, below_rim_m))
+        if self.s_open <= 0.0:
+            self.dwell_steps = 0
+        return self.s_open >= self.test.boundary
+
+    def update_rim(self, force_xyz_n: Sequence[float] | np.ndarray, below_rim_m: float) -> bool:
+        """Accumulate rim-vs-chamfer evidence after capture; True when capture should un-latch."""
+        self.s_rim = max(0.0, self.s_rim + self.test.llr_rim(force_xyz_n, below_rim_m))
+        return self.s_rim >= self.test.boundary
+
+    def should_dwell(self) -> bool:
+        """Hold position and re-sample while the opening statistic is undecided."""
+        if 0.0 < self.s_open < self.test.boundary and self.dwell_steps < self.test.max_dwell_steps:
+            self.dwell_steps += 1
+            return True
+        return False
+
+    def latch(self) -> None:
+        self.s_open = 0.0
+        self.s_rim = 0.0
+        self.dwell_steps = 0
+
+    def unlatch(self) -> None:
+        self.unlatch_count += 1
+        self.latch()
+
+
 def coarse_true_state(contact_state: str, jammed: bool = False) -> EstimatedContactState:
     """Map a simulator `contact_state` label onto the classifier's coarse label set."""
     if jammed or contact_state in ("jammed", "wedged"):
@@ -275,6 +409,17 @@ def calibrate_contact_classifier(
     counts: Dict[str, int] = {}
     for _, st, _ in log:
         counts[st] = counts.get(st, 0) + 1
+    # Rim reaction stiffness `F_z = k_rim * d` (least squares through the origin) and the chamfer
+    # reaction relative to the rim at equal commanded depth, for `SequentialCaptureTest`
+    rim_fd = np.asarray([(float(f[2]), d) for f, st, d in log if st == "flat_rim" and d > 0.0], dtype=np.float64)
+    k_rim = (
+        float(np.sum(rim_fd[:, 0] * rim_fd[:, 1]) / np.sum(rim_fd[:, 1] ** 2)) if rim_fd.size else None
+    )
+    ch_frac = (
+        np.asarray([float(f[2]) / (k_rim * d) for f, st, d in log if st == "chamfer" and d > 0.0], dtype=np.float64)
+        if k_rim
+        else np.zeros(0)
+    )
     calib = {
         "n_rollouts": int(n_rollouts),
         "n_samples": len(log),
@@ -286,6 +431,8 @@ def calibrate_contact_classifier(
         "min_in_contact_fz_n": round(float(np.min(fz_contact)), 5) if fz_contact.size else None,
         "max_flat_rim_shear_ratio": round(float(np.max(ratio_rim)), 5) if ratio_rim.size else None,
         "min_chamfer_shear_ratio": round(float(np.min(ratio_ch)), 5) if ratio_ch.size else None,
+        "rim_stiffness_n_m": round(k_rim, 3) if k_rim else None,
+        "max_chamfer_fz_fraction": round(float(np.max(ch_frac)), 5) if ch_frac.size else None,
     }
     return replace(base, contact_fz_n=float(fz_thr), shear_ratio=float(r_thr), calibration=calib)
 
@@ -321,6 +468,7 @@ def _summ(results: Sequence[Any]) -> Dict[str, Any]:
     succ = int(sum(int(r.success) for r in results))
     fcap = int(sum(int(r.false_capture) for r in results))
     abort = int(sum(int(r.failure_mode == "search_radius_exhausted_rim_hangup") for r in results))
+    unlatched = int(sum(int(getattr(r, "unlatch_count", 0) > 0) for r in results))
     steps_cap = [r.capture_step for r in results if r.captured]
     fails: Dict[str, int] = {}
     for r in results:
@@ -335,6 +483,7 @@ def _summ(results: Sequence[Any]) -> Dict[str, Any]:
         "false_capture_rate_pct": round(100.0 * fcap / max(1, n), 2),
         "false_capture_wilson95_pct": list(wilson_interval_pct(fcap, n)),
         "search_exhausted_abort_rate_pct": round(100.0 * abort / max(1, n), 2),
+        "unlatched_trial_rate_pct": round(100.0 * unlatched / max(1, n), 2),
         "mean_peak_force_n": round(float(np.mean([r.peak_force_n for r in results])), 3),
         "mean_steps": round(float(np.mean([r.steps for r in results])), 1),
         "mean_steps_to_capture": round(float(np.mean(steps_cap)), 1) if steps_cap else None,
@@ -360,18 +509,23 @@ def benchmark_wrench_observation(
     classifier: Optional[AnalyticContactClassifier] = None,
     calibration_rollouts: int = 200,
     control_dt_s: float = 0.01,
+    modes: Sequence[ObservationMode] = ("oracle", "wrench", "sequential"),
+    sequential_test: Optional[SequentialCaptureTest] = None,
 ) -> Dict[str, Any]:
-    """Oracle vs wrench observation across force noise, bias drift, and an out-of-range offset band.
+    """Oracle vs wrench vs sequential observation across force noise, bias drift, and an out-of-range band.
 
     Every `(mode, sensor)` cell replays the same `n_trials` start conditions with per-trial RNG
     streams seeded by `(seed, trial)`, so the cells differ only in observation.
     `drift_variant = (noise_n, drift_n_per_s)` adds a bias-drift cell and
     `averaged_variant = (noise_n, samples_per_step)` adds a cell where each control step averages
-    several raw sensor samples. Wrench-mode cells use `classifier.for_sensor(spec)`.
+    several raw sensor samples. Wrench and sequential cells use `classifier.for_sensor(spec)`;
+    sequential cells add `sequential_test.for_sensor(spec)` (default: built from the classifier
+    calibration via `SequentialCaptureTest.from_calibration`).
     """
     from .tactile import ClearVesselBevel, run_active_tactile_insertion
 
     clf = classifier if classifier is not None else calibrate_contact_classifier(n_rollouts=calibration_rollouts)
+    seq_test = sequential_test if sequential_test is not None else SequentialCaptureTest.from_calibration(clf.calibration)
     vessel = ClearVesselBevel()
     center = np.asarray(vessel.center_xy, dtype=np.float64)
 
@@ -390,6 +544,7 @@ def benchmark_wrench_observation(
                     observation_mode=mode,
                     wrench_sensor_spec=spec,
                     contact_classifier=clf.for_sensor(spec),
+                    sequential_test=seq_test.for_sensor(spec) if mode == "sequential" else None,
                 )
             )
         return _summ(res)
@@ -422,14 +577,14 @@ def benchmark_wrench_observation(
             )
         )
     for name, spec in sensor_specs:
-        for mode in ("oracle", "wrench"):
+        for mode in modes:
             cells.append({"sensor": name, "mode": mode, **_run_cell(grid, mode, spec)})  # type: ignore[arg-type]
 
     out_of_range: List[Dict[str, Any]] = []
     if out_of_range_mm is not None:
         grid_oor = _trial_grid(n_trials, seed + 1, out_of_range_mm, friction_range, tilt_range_deg)
         spec_oor = WrenchSensorSpec(force_noise_n=out_of_range_noise_n, control_dt_s=control_dt_s)
-        for mode in ("oracle", "wrench"):
+        for mode in modes:
             out_of_range.append(
                 {"sensor": f"noise_{out_of_range_noise_n:g}N", "mode": mode, **_run_cell(grid_oor, mode, spec_oor)}  # type: ignore[arg-type]
             )
@@ -451,6 +606,16 @@ def benchmark_wrench_observation(
             "drag_cone_deg": clf.drag_cone_deg,
             "k_sigma": clf.k_sigma,
             "calibration": clf.calibration,
+        },
+        "sequential_test": {
+            "rim_stiffness_n_m": round(seq_test.rim_stiffness_n_m, 3),
+            "chamfer_fz_fraction": round(seq_test.chamfer_fz_fraction, 5),
+            "chamfer_shear_ratio": round(seq_test.chamfer_shear_ratio, 5),
+            "alpha": seq_test.alpha,
+            "beta": seq_test.beta,
+            "boundary": round(seq_test.boundary, 4),
+            "max_dwell_steps": seq_test.max_dwell_steps,
+            "min_sigma_n": seq_test.min_sigma_n,
         },
         "cells": cells,
         "out_of_range": out_of_range,
@@ -483,15 +648,67 @@ def evaluate_wrench_criteria(
     }
 
 
+def evaluate_sequential_criteria(
+    result: Dict[str, Any],
+    *,
+    sensors: Sequence[str] = ("noise_0.01N", "noise_0.05N_avg10"),
+    success_floor_pct: float = 85.0,
+    false_capture_ceiling_pct: float = 5.0,
+    kill_false_capture_pct: float = 15.0,
+) -> Dict[str, Any]:
+    """Success / kill evaluation of the `sequential` rows against the `wrench` rows on `sensors`.
+
+    Success: on every sensor, sequential success `>= success_floor_pct`, false capture
+    `< false_capture_ceiling_pct`, and its success Wilson interval does not overlap the wrench one.
+    Kill: on any sensor, false capture `> kill_false_capture_pct` or success not above the upper end
+    of the wrench success Wilson interval.
+    """
+    per: Dict[str, Any] = {}
+    for name in sensors:
+        by_mode = {c["mode"]: c for c in result["cells"] if c["sensor"] == name}
+        if "wrench" not in by_mode or "sequential" not in by_mode:
+            raise KeyError(f"Need wrench and sequential cells for sensor {name!r}")
+        w, sq = by_mode["wrench"], by_mode["sequential"]
+        w_ci = tuple(w["success_wilson95_pct"])
+        sq_ci = tuple(sq["success_wilson95_pct"])
+        separated = bool(sq_ci[0] > w_ci[1] or sq_ci[1] < w_ci[0])
+        per[name] = {
+            "wrench_success_rate_pct": w["success_rate_pct"],
+            "wrench_success_wilson95_pct": list(w_ci),
+            "wrench_false_capture_rate_pct": w["false_capture_rate_pct"],
+            "sequential_success_rate_pct": sq["success_rate_pct"],
+            "sequential_success_wilson95_pct": list(sq_ci),
+            "sequential_false_capture_rate_pct": sq["false_capture_rate_pct"],
+            "wilson_intervals_separated": separated,
+            "success": bool(
+                sq["success_rate_pct"] >= success_floor_pct
+                and sq["false_capture_rate_pct"] < false_capture_ceiling_pct
+                and separated
+            ),
+            "kill": bool(
+                sq["false_capture_rate_pct"] > kill_false_capture_pct or sq["success_rate_pct"] <= w_ci[1]
+            ),
+        }
+    return {
+        "sensors": list(sensors),
+        "per_sensor": per,
+        "success": bool(per) and all(v["success"] for v in per.values()),
+        "kill": any(v["kill"] for v in per.values()),
+    }
+
+
 __all__ = [
     "AnalyticContactClassifier",
     "DEFAULT_NOISE_LEVELS_N",
     "EstimatedContactState",
     "ObservationMode",
+    "SequentialCaptureState",
+    "SequentialCaptureTest",
     "WrenchSensor",
     "WrenchSensorSpec",
     "benchmark_wrench_observation",
     "calibrate_contact_classifier",
     "coarse_true_state",
+    "evaluate_sequential_criteria",
     "evaluate_wrench_criteria",
 ]

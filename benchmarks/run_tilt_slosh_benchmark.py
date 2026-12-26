@@ -4,8 +4,9 @@ Writes `benchmarks/results/tilt_slosh_sweep.json` with:
 1. `sweep`: `24` physical conditions x `2` mismatch sides x `--seeds-per-side` continuous draws
    comparing `toppra_unshaped`, `toppra_ZVD`, `tilt_only`, `tilt_ZV` under the nominal surrogate and
    a perturbed surrogate (rotary stiffening doubled, `cos_tilt` clamp removed), with Wilson 95%
-   intervals, center vs corner peak `eta / h_free`, ringdown, cycle overhead, minimum clearance and
-   the proposal's success / kill evaluation.
+   intervals, center vs corner peak `eta / h_free`, ringdown, cycle overhead (including the uniform
+   retiming that brings tilted joint paths within the stage-indexing joint limits), full-scene
+   minimum clearance and the proposal's success / kill evaluation.
 2. `tilt_law_ablation`: nominal-model (`0%` mismatch) spill counts for `tilt_only` and `tilt_ZV`
    across tilt-law smoothing / angular-acceleration settings on the 24 conditions.
 
@@ -159,6 +160,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     }
     if not args.no_ablation:
         out["tilt_law_ablation_nominal_model"] = _tilt_law_ablation(base, arm)
+        out["tilt_law_ablation_note"] = (
+            "orientation-law timing only: no wrist IK, joint-limit retiming or clearance check"
+        )
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(out, indent=2, sort_keys=True, default=_json_default) + "\n", encoding="utf-8")
