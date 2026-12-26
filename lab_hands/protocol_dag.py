@@ -1199,7 +1199,14 @@ class UnitShorthandCanonicalRule:
     RULE_ID: str = "unit_shorthand_canonical_v1"
 
     _TEMP_PATTERNS: Tuple[Tuple[re.Pattern[str], float], ...] = (
-        (re.compile(r"\b(?:at\s+)?(?:rt|room\s+temp(?:erature)?|ambient)\b", re.IGNORECASE), 22.0),
+        (
+            re.compile(
+                r"\b(?:(?i:at)\s+)?(?:(?i:room\s+temp(?:erature)?|ambient)|"
+                r"(?<![-\w])RT(?![-\w])(?!\s*(?:[-/]\s*(?i:PCR|qPCR|LAMP)|"
+                r"(?i:reaction|buffer|enzyme|mix|primer|step|kit|product|polymerase|transcriptase)\b)))\b"
+            ),
+            22.0,
+        ),
         (re.compile(r"\b(?:on\s+ice|ice[- ]bath|in\s+ice|\bice\b)", re.IGNORECASE), 4.0),
         (re.compile(r"(-?\d+(?:\.\d+)?)\s*°?\s*c\b", re.IGNORECASE), float("nan")),
     )
@@ -1297,8 +1304,14 @@ class RejectVagueManipulationRule:
             "Vague agitation/incubation duration ('briefly'/'for a while'); specify exact seconds or minutes.",
         ),
         (
-            re.compile(r"\b(?:briefly|somehow|roughly\s+some|a\s+pinch\s+of)\b", re.IGNORECASE),
-            "Non-deterministic vague adverb ('briefly'/'somehow') rejected fail-closed.",
+            re.compile(
+                r"\b(?:briefly|somehow|roughly\s+some|a\s+pinch(?:\s+of)?|a\s+dash(?:\s+of)?|"
+                r"a\s+dab(?:\s+of)?|a\s+scoop(?:\s+of)?|a\s+spatula\s+tip(?:\s+of)?|"
+                r"q\.?s\.?|to\s+taste|as\s+(?:needed|required)|enough\s+to\s+(?:cover|submerge)|"
+                r"unmeasured|a\s+few\s+moments|for\s+a\s+moment)\b",
+                re.IGNORECASE,
+            ),
+            "Non-deterministic vague adverb/quantifier rejected fail-closed.",
         ),
     )
 

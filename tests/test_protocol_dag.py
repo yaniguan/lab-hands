@@ -900,3 +900,29 @@ def test_zero_forbidden_runtime_imports() -> None:
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported_roots.add(node.module.split(".")[0])
     assert imported_roots.isdisjoint(forbidden)
+
+
+def test_rt_pcr_disambiguation_and_expanded_vague_terms() -> None:
+    from lab_hands.protocol_dag import RejectVagueManipulationRule
+
+    assert UnitShorthandCanonicalRule.parse_temperature_c("incubate at RT") == pytest.approx(22.0)
+    assert UnitShorthandCanonicalRule.parse_temperature_c("hold at room temperature") == pytest.approx(22.0)
+    for non_temp in (
+        "run RT-PCR for 30 cycles",
+        "prepare RT-qPCR master mix",
+        "add RT enzyme to tube_A",
+        "set up reverse transcriptase RT reaction",
+    ):
+        assert UnitShorthandCanonicalRule.parse_temperature_c(non_temp) is None, f"False RT match: {non_temp}"
+
+    for phrase in (
+        "add a scoop of NaCl",
+        "add a spatula tip of catalyst",
+        "add a dash of buffer",
+        "top up water q.s.",
+        "add liquid enough to cover the chip",
+        "add buffer as required",
+        "wait a few moments",
+    ):
+        with pytest.raises(VagueManipulationSpecError):
+            RejectVagueManipulationRule.check_text(phrase)
